@@ -117,3 +117,31 @@ def test_upload_deduplication_delete_and_audit(client):
     del_res = test_client.delete(f"/api/v1/documents/{doc_id}")
     assert del_res.status_code == 200
     assert len(list(storage_path.iterdir())) == 0
+
+
+def test_cors_allows_vercel_production_and_preview_origins(client):
+    test_client, _ = client
+    for origin in [
+        "https://z-guard-frontend-nine.vercel.app",
+        "https://z-guard-frontend-git-preview-demo.vercel.app",
+        "http://localhost:5173",
+    ]:
+        pre = test_client.options(
+            "/api/v1/documents",
+            headers={
+                "Origin": origin,
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "content-type",
+            },
+        )
+        assert pre.status_code == 200
+        assert pre.headers.get("access-control-allow-origin") == origin
+
+    untrusted = test_client.options(
+        "/api/v1/documents",
+        headers={
+            "Origin": "https://untrusted-site.example.com",
+            "Access-Control-Request-Method": "POST",
+        },
+    )
+    assert untrusted.headers.get("access-control-allow-origin") is None

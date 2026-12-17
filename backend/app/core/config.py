@@ -13,7 +13,10 @@ class Settings(BaseSettings):
     storage_dir: str = "./storage"
     max_upload_mb: int = 25
     allowed_extensions: str = "pdf,docx,png,jpg,jpeg,txt,csv,json,md"
-    cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
+    cors_origins: str = (
+        "http://localhost:5173,http://127.0.0.1:5173,https://z-guard-frontend-nine.vercel.app"
+    )
+    cors_origin_regex: str = r"^https://z-guard-frontend(?:-[a-z0-9-]+)?\.vercel\.app$"
     sarvam_api_key: str = Field(default="", validation_alias="SARVAM_API_KEY", repr=False)
     sarvam_base_url: str = "https://api.sarvam.ai"
     sarvam_timeout_seconds: float = 30.0
