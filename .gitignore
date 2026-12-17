@@ -1,0 +1,51 @@
+# Dependencies
+node_modules/
+frontend/node_modules/
+
+# Build outputs
+frontend/dist/
+dist/
+build/
+.vercel/
+
+# Environment & Secrets
+.env
+.env.*
+backend/.env
+backend/.env.*
+frontend/.env
+frontend/.env.*
+!.env.example
+!backend/.env.example
+!frontend/.env.example
+*.pem
+*.key
+
+# Python / FastAPI
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+
+# Databases, Uploaded Documents, Protected Outputs & Downloaded AI/OCR Models
+*.db
+*.sqlite
+*.sqlite3
+backend/storage/
+storage/
+backend/.ocr_cache/
+.ocr_cache/
+*.pth
+*.onnx
+*.safetensors
+*.bin
+
+# IDE, OS & Logs
+.vscode/
+.DS_Store
+Thumbs.db
+*.log
+tmp/
+temp/
