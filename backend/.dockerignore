@@ -1,0 +1,38 @@
+# Secrets & local config
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Local databases, uploaded files, redacted outputs, and logs
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+storage/
+*.log
+
+# Local model caches & weights
+.ocr_cache/
+*.pth
+*.onnx
+*.safetensors
+*.bin
+
+# Python & test caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+tests/
+
+# VCS & editor files
+.git/
+.gitignore
+.vscode/
+.DS_Store
+Thumbs.db

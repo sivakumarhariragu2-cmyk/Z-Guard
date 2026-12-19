@@ -4,6 +4,7 @@ export type NavSectionId =
   | 'scanner'
   | 'protection'
   | 'verification'
+  | 'sharing'
   | 'reports';
 
 export type WorkflowStage =
@@ -313,4 +314,52 @@ export interface AppSettings {
   strictVerificationGate: boolean;
   defaultMaskingToken: string;
   preferredLanguage: string;
+}
+
+export type ShareStatus = 'Active' | 'Expired' | 'Access Limit Reached' | 'Revoked';
+
+export interface ShareLink {
+  id: string;
+  document_id: string;
+  document_name: string;
+  artifact_variant: 'original' | 'translated';
+  artifact_format: string;
+  token_prefix: string;
+  expires_at: string;
+  max_accesses: number;
+  access_count: number;
+  remaining_accesses: number;
+  password_protected: boolean;
+  status: ShareStatus;
+  created_at: string;
+  revoked_at?: string | null;
+  last_accessed_at?: string | null;
+}
+
+export interface ShareLinkCreateInput {
+  document_id: string;
+  variant: 'original' | 'translated';
+  expires_in_minutes: number;
+  max_accesses: number;
+  password_protected: boolean;
+  password?: string;
+}
+
+export interface ShareLinkCreateResponse {
+  share: ShareLink;
+  access_token: string;
+  share_path: string;
+}
+
+export interface SharePublicInfo {
+  artifact_variant: 'original' | 'translated';
+  artifact_format: string;
+  document_name: string;
+  status: ShareStatus;
+  password_protected: boolean;
+  expires_at: string;
+  max_accesses: number;
+  access_count: number;
+  remaining_accesses: number;
+  verified_protected: boolean;
 }

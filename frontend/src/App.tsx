@@ -7,6 +7,8 @@ import { DocumentsSection } from './sections/DocumentsSection';
 import { PrivacyScannerSection } from './sections/PrivacyScannerSection';
 import { ProtectionCenterSection } from './sections/ProtectionCenterSection';
 import { VerificationSection } from './sections/VerificationSection';
+import { SecureSharingSection } from './sections/SecureSharingSection';
+import { SharedAccessView } from './sections/SharedAccessView';
 import { ReportsAuditSection } from './sections/ReportsAuditSection';
 
 const ActiveSectionView: React.FC = () => {
@@ -23,18 +25,38 @@ const ActiveSectionView: React.FC = () => {
       return <ProtectionCenterSection />;
     case 'verification':
       return <VerificationSection />;
+    case 'sharing':
+      return <SecureSharingSection />;
     case 'reports':
       return <ReportsAuditSection />;
   }
 };
 
 export function App() {
+  const [shareToken, setShareToken] = React.useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const match = /^\/share\/([^/]+)\/?$/.exec(window.location.pathname);
+    return match ? decodeURIComponent(match[1]) : null;
+  });
+
   return (
     <ZGuardProvider>
-      <AppShell>
-        <ActiveSectionView />
-      </AppShell>
-      <SettingsModal />
+      {shareToken ? (
+        <SharedAccessView
+          token={shareToken}
+          onExitShareView={() => {
+            window.history.pushState({}, '', '/');
+            setShareToken(null);
+          }}
+        />
+      ) : (
+        <>
+          <AppShell>
+            <ActiveSectionView />
+          </AppShell>
+          <SettingsModal />
+        </>
+      )}
     </ZGuardProvider>
   );
 }

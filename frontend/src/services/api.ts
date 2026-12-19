@@ -7,6 +7,10 @@ import type {
   RedactionResult,
   RiskLevel,
   SensitivityCategory,
+  ShareLink,
+  ShareLinkCreateInput,
+  ShareLinkCreateResponse,
+  SharePublicInfo,
   SummaryResult,
   TranslationResult,
   VerificationReport,
@@ -246,5 +250,48 @@ export function createZGuardApi(baseUrl: string) {
     getWorkspaceReportPdfUrl: () => `${normalizedBase}/api/v1/reports/workspace/pdf`,
     getDocumentReportPdfUrl: (documentId: string) =>
       `${normalizedBase}/api/v1/reports/documents/${encodeURIComponent(documentId)}/pdf`,
+    createShareLink: (payload: ShareLinkCreateInput) =>
+      request<ShareLinkCreateResponse>('/api/v1/shares', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
+    listShareLinks: (documentId?: string) => {
+      const qs = documentId ? `?document_id=${encodeURIComponent(documentId)}` : '';
+      return request<ShareLink[]>(`/api/v1/shares${qs}`);
+    },
+    revokeShareLink: (shareId: string) =>
+      request<ShareLink>(`/api/v1/shares/${encodeURIComponent(shareId)}/revoke`, {
+        method: 'POST',
+      }),
+    getPublicShareInfo: (token: string) =>
+      request<SharePublicInfo>(`/api/v1/shares/access/${encodeURIComponent(token)}`),
+    downloadSharedDocument: async (
+      token: string,
+      password?: string
+    ): Promise<{ blob: Blob; filename: string }> => {
+      const response = await fetch(
+        `${normalizedBase}/api/v1/shares/access/${encodeURIComponent(token)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ password: password ?? null }),
+        }
+      );
+      if (!response.ok) {
+        let message = `Request failed (${response.status})`;
+        try {
+          const payload = (await response.json()) as { detail?: string };
+          if (payload.detail) message = payload.detail;
+        } catch {
+          // ignore
+        }
+        throw new Error(message);
+      }
+      const disposition = response.headers.get('content-disposition') ?? '';
+      const match = /filename="?([^";]+)"?/i.exec(disposition);
+      const filename = match?.[1] ?? 'protected-document';
+      const blob = await response.blob();
+      return { blob, filename };
+    },
   };
 }

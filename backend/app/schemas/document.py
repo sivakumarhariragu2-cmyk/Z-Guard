@@ -1,6 +1,6 @@
 from datetime import datetime
 from typing import List, Optional
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class EngineAvailability(BaseModel):
@@ -240,3 +240,53 @@ class VerificationOut(BaseModel):
     total_duration_ms: Optional[float] = None
     download_allowed: bool
     verified_at: datetime
+
+
+class ShareLinkCreateRequest(BaseModel):
+    document_id: str
+    variant: str = "original"  # "original" | "translated"
+    expires_in_minutes: int = Field(default=60, ge=1, le=43200)
+    max_accesses: int = Field(default=5, ge=1, le=1000)
+    password_protected: bool = False
+    password: Optional[str] = Field(default=None, min_length=4, max_length=128)
+
+
+class ShareLinkOut(BaseModel):
+    id: str
+    document_id: str
+    document_name: str
+    artifact_variant: str
+    artifact_format: str
+    token_prefix: str
+    expires_at: datetime
+    max_accesses: int
+    access_count: int
+    remaining_accesses: int
+    password_protected: bool
+    status: str  # "Active" | "Expired" | "Access Limit Reached" | "Revoked"
+    created_at: datetime
+    revoked_at: Optional[datetime] = None
+    last_accessed_at: Optional[datetime] = None
+
+
+class ShareLinkCreateOut(BaseModel):
+    share: ShareLinkOut
+    access_token: str
+    share_path: str
+
+
+class SharePublicInfoOut(BaseModel):
+    artifact_variant: str
+    artifact_format: str
+    document_name: str
+    status: str  # "Active" | "Expired" | "Access Limit Reached" | "Revoked"
+    password_protected: bool
+    expires_at: datetime
+    max_accesses: int
+    access_count: int
+    remaining_accesses: int
+    verified_protected: bool
+
+
+class ShareAccessRequest(BaseModel):
+    password: Optional[str] = Field(default=None, max_length=128)

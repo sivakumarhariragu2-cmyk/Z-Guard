@@ -8,13 +8,13 @@ afterEach(() => {
 });
 
 describe('Z-Guard Enterprise Application', () => {
-  it('renders exactly 6 main sidebar navigation sections, hides technical diagnostics, and keeps Settings in profile menu', () => {
+  it('renders 7 main sidebar navigation sections (existing 6 + Secure Sharing), hides technical diagnostics, and keeps Settings in profile menu', () => {
     render(<App />);
 
     const sidebar = screen.getByRole('navigation', { name: /primary sidebar/i });
     const navButtons = within(sidebar).getAllByRole('button');
 
-    expect(navButtons).toHaveLength(6);
+    expect(navButtons).toHaveLength(7);
     expect(navButtons.map((b) => b.textContent)).toEqual(
       expect.arrayContaining([
         expect.stringContaining('Dashboard'),
@@ -22,6 +22,7 @@ describe('Z-Guard Enterprise Application', () => {
         expect.stringContaining('Privacy Scanner'),
         expect.stringContaining('Protection Center'),
         expect.stringContaining('Verification'),
+        expect.stringContaining('Secure Sharing'),
         expect.stringContaining('Reports & Audit'),
       ])
     );
@@ -60,6 +61,11 @@ describe('Z-Guard Enterprise Application', () => {
 
     fireEvent.click(within(sidebar).getByRole('button', { name: /Verification/i }));
     expect(screen.getByText(/No active document for Verification/i)).toBeInTheDocument();
+
+    fireEvent.click(within(sidebar).getByRole('button', { name: /Secure Sharing/i }));
+    expect(
+      screen.getByText(/No Verified Protected Documents Ready to Share/i)
+    ).toBeInTheDocument();
 
     fireEvent.click(within(sidebar).getByRole('button', { name: /Reports & Audit/i }));
     expect(screen.getByText(/Document Processing Report/i)).toBeInTheDocument();
@@ -344,5 +350,268 @@ describe('Z-Guard Enterprise Application', () => {
     await waitFor(() => {
       expect(screen.getByText(/Rejection reason: Not a real credential/i)).toBeInTheDocument();
     });
+  });
+
+  it('creates and revokes a secure share link for an independently verified document and supports /share/<token> access view', async () => {
+    let linksState = [
+      {
+        id: 'shr-existing-1',
+        document_id: 'doc-verified-1',
+        document_name: 'verified-case.pdf',
+        artifact_variant: 'original',
+        artifact_format: 'pdf',
+        token_prefix: 'abc123def4',
+        expires_at: new Date(Date.now() + 3600_000).toISOString(),
+        max_accesses: 5,
+        access_count: 1,
+        remaining_accesses: 4,
+        password_protected: true,
+        status: 'Active',
+        created_at: new Date().toISOString(),
+        revoked_at: null,
+        last_accessed_at: null,
+      },
+    ];
+
+    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = (init?.method || 'GET').toUpperCase();
+
+      if (url.endsWith('/api/v1/health')) {
+        return new Response(
+          JSON.stringify({
+            status: 'ok',
+            version: '0.1.0',
+            database: 'connected',
+            storage: 'ready',
+            engines: {
+              pymupdf: true,
+              python_docx: true,
+              pillow: true,
+              rapidocr: true,
+              easyocr_tamil: false,
+              trocr_handwritten: false,
+              tesseract: false,
+              paddleocr: false,
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith('/api/v1/documents')) {
+        return new Response(
+          JSON.stringify([
+            {
+              id: 'doc-verified-1',
+              name: 'verified-case.pdf',
+              extension: 'pdf',
+              mime_type: 'application/pdf',
+              size: 4096,
+              sha256: 'hash-verified-1',
+              stage: 'verified',
+              uploaded_at: new Date().toISOString(),
+            },
+          ]),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith('/api/v1/audit')) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url.endsWith('/api/v1/reports/workspace')) {
+        return new Response(
+          JSON.stringify({
+            generated_at: new Date().toISOString(),
+            summary: {
+              total_documents: 1,
+              documents_processed: 1,
+              documents_awaiting_review: 0,
+              total_detections: 1,
+              redacted_documents: 1,
+              verified_documents: 1,
+              failed_verifications: 0,
+              duplicate_detections: 0,
+            },
+            documents: [
+              {
+                generated_at: new Date().toISOString(),
+                document: {
+                  id: 'doc-verified-1',
+                  name: 'verified-case.pdf',
+                  extension: 'pdf',
+                  mime_type: 'application/pdf',
+                  size: 4096,
+                  sha256: 'hash-verified-1',
+                  stage: 'verified',
+                  uploaded_at: new Date().toISOString(),
+                },
+                extraction: {
+                  completed: true,
+                  method: 'pymupdf',
+                  total_pages: 1,
+                  needs_review: false,
+                  scripts_detected: ['latin'],
+                  warnings: [],
+                  extracted_at: new Date().toISOString(),
+                },
+                privacy_scan: {
+                  total_detections: 1,
+                  category_counts: { email: 1 },
+                  review_counts: { approved: 1 },
+                  needs_review_count: 0,
+                },
+                redaction: {
+                  completed: true,
+                  output_filename: 'redacted_verified-case.pdf',
+                  redacted_regions_count: 1,
+                  pages_redacted: [1],
+                  metadata_stripped: true,
+                  created_at: new Date().toISOString(),
+                },
+                verification: {
+                  status: 'Verified',
+                  original_sha256: 'hash-verified-1',
+                  protected_sha256: 'hash-protected-1',
+                  failure_reasons: [],
+                  verified_at: new Date().toISOString(),
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('/api/v1/documents/doc-verified-1/verification?variant=original')) {
+        return new Response(
+          JSON.stringify({
+            document_id: 'doc-verified-1',
+            artifact_variant: 'original',
+            status: 'Verified',
+            original_sha256: 'hash-verified-1',
+            protected_sha256: 'hash-protected-1',
+            checks: [],
+            failure_reasons: [],
+            residual_issues: [],
+            download_allowed: true,
+            verified_at: new Date().toISOString(),
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('/api/v1/documents/doc-verified-1/verification?variant=translated')) {
+        return new Response(JSON.stringify({ detail: 'Not found' }), { status: 404 });
+      }
+      if (url.endsWith('/api/v1/shares') && method === 'GET') {
+        return new Response(JSON.stringify(linksState), { status: 200 });
+      }
+      if (url.endsWith('/api/v1/shares') && method === 'POST') {
+        const created = {
+          id: 'shr-new-2',
+          document_id: 'doc-verified-1',
+          document_name: 'verified-case.pdf',
+          artifact_variant: 'original',
+          artifact_format: 'pdf',
+          token_prefix: 'zg_new9988',
+          expires_at: new Date(Date.now() + 3600_000).toISOString(),
+          max_accesses: 3,
+          access_count: 0,
+          remaining_accesses: 3,
+          password_protected: true,
+          status: 'Active',
+          created_at: new Date().toISOString(),
+          revoked_at: null,
+          last_accessed_at: null,
+        };
+        linksState = [created, ...linksState];
+        return new Response(
+          JSON.stringify({
+            share: created,
+            access_token: 'zg_new9988_random_secret_token',
+            share_path: '/share/zg_new9988_random_secret_token',
+          }),
+          { status: 201 }
+        );
+      }
+      if (url.endsWith('/api/v1/shares/shr-existing-1/revoke') && method === 'POST') {
+        linksState = linksState.map((l) =>
+          l.id === 'shr-existing-1' ? { ...l, status: 'Revoked', remaining_accesses: 0 } : l
+        );
+        return new Response(JSON.stringify(linksState.find((l) => l.id === 'shr-existing-1')), {
+          status: 200,
+        });
+      }
+      if (url.endsWith('/api/v1/shares/access/zg_new9988_random_secret_token') && method === 'GET') {
+        return new Response(
+          JSON.stringify({
+            artifact_variant: 'original',
+            artifact_format: 'pdf',
+            document_name: 'verified-case.pdf',
+            status: 'Active',
+            password_protected: true,
+            expires_at: new Date(Date.now() + 3600_000).toISOString(),
+            max_accesses: 3,
+            access_count: 0,
+            remaining_accesses: 3,
+            verified_protected: true,
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith('/api/v1/shares/access/zg_new9988_random_secret_token') && method === 'POST') {
+        return new Response(
+          JSON.stringify({ detail: 'Invalid or missing password for this secure share link.' }),
+          { status: 401 }
+        );
+      }
+      return new Response(JSON.stringify({ detail: 'Not found' }), { status: 404 });
+    });
+
+    vi.stubGlobal('fetch', mockFetch);
+
+    render(<App />);
+    const sidebar = screen.getByRole('navigation', { name: /primary sidebar/i });
+    fireEvent.click(within(sidebar).getByRole('button', { name: /Secure Sharing/i }));
+
+    await waitFor(() => {
+      expect(screen.getByLabelText(/Verified Protected Document/i)).toBeInTheDocument();
+    });
+
+    // Enable password protection and create a new link
+    fireEvent.click(screen.getByLabelText(/Require password/i));
+    fireEvent.change(screen.getByLabelText(/Optional Password Protection/i), {
+      target: { value: 'Secret99!' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Generate Secure Link/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/Secure Share Link Generated/i)).toBeInTheDocument();
+    });
+    expect(screen.getByText(/\/share\/zg_new9988_random_secret_token/)).toBeInTheDocument();
+
+    // Revoke existing link
+    const revokeButtons = screen.getAllByRole('button', { name: /^Revoke$/i });
+    fireEvent.click(revokeButtons[revokeButtons.length - 1]);
+
+    await waitFor(() => {
+      expect(screen.getAllByText('Revoked').length).toBeGreaterThanOrEqual(1);
+    });
+
+    // Verify public recipient /share/<token> route prompts for password and handles invalid password error
+    window.history.pushState({}, '', '/share/zg_new9988_random_secret_token');
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText(/Z-Guard Secure Share/i)).toBeInTheDocument();
+    });
+    fireEvent.change(screen.getByLabelText(/Share Password Required/i), {
+      target: { value: 'wrong' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Download Protected Document/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/Invalid or missing password/i)).toBeInTheDocument();
+    });
+
+    window.history.pushState({}, '', '/');
   });
 });

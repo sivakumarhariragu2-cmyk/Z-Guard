@@ -4,6 +4,7 @@ import string
 from typing import List, Optional
 import numpy as np
 
+from app.core.config import get_settings
 from app.services.ocr.base import OcrLine, OcrProvider, OcrResult
 
 
@@ -18,18 +19,16 @@ class EasyOcrTamilProvider(OcrProvider):
     _reader = None
 
     def _cache_dir(self) -> Path:
-        # Resolve backend/.ocr_cache relative to this file
-        backend_root = Path(__file__).resolve().parents[3]
-        local_cache = backend_root / ".ocr_cache"
-        if (local_cache / "tamil.pth").exists() and (local_cache / "craft_mlt_25k.pth").exists():
-            return local_cache
-        return Path.home() / ".EasyOCR" / "model"
+        return get_settings().resolved_easyocr_cache_dir
+
+    def _has_cached_weights(self, cache: Path) -> bool:
+        return (cache / "tamil.pth").exists() and (cache / "craft_mlt_25k.pth").exists()
 
     def is_available(self) -> bool:
         if importlib.util.find_spec("easyocr") is None:
             return False
-        cache = self._cache_dir()
-        return (cache / "tamil.pth").exists() and (cache / "craft_mlt_25k.pth").exists()
+        settings = get_settings()
+        return self._has_cached_weights(self._cache_dir()) or bool(settings.allow_model_download)
 
     def _get_reader(self):
         if EasyOcrTamilProvider._reader is None:
@@ -44,11 +43,13 @@ class EasyOcrTamilProvider(OcrProvider):
             g1["characters"] = g1["symbols"] + string.ascii_lowercase + string.ascii_uppercase + ta_chars
 
             cache = self._cache_dir()
+            cache.mkdir(parents=True, exist_ok=True)
+            allow_dl = bool(get_settings().allow_model_download) and not self._has_cached_weights(cache)
             EasyOcrTamilProvider._reader = easyocr.Reader(
                 ["ta"],
                 gpu=False,
                 model_storage_directory=str(cache),
-                download_enabled=False,
+                download_enabled=allow_dl,
                 verbose=False,
             )
         return EasyOcrTamilProvider._reader

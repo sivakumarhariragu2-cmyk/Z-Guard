@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 from typing import Dict, List, Tuple
 
+from app.core.config import get_settings
 from app.services.extraction.language import detect_scripts
 from app.services.protection.masking import MaskedPage
 
@@ -71,7 +72,7 @@ class LocalProtectedTranslationProvider(TranslationProvider):
     _loaded_models: Dict[str, Tuple[object, object]] = {}
 
     def _hf_cache_dir(self) -> Path:
-        return Path.home() / ".cache" / "huggingface" / "hub"
+        return get_settings().resolved_hf_hub_cache_dir
 
     def _is_repo_cached(self, repo_id: str) -> bool:
         folder = f"models--{repo_id.replace('/', '--')}"
@@ -83,14 +84,30 @@ class LocalProtectedTranslationProvider(TranslationProvider):
             import transformers  # noqa: F401
         except ImportError:
             return False
-        return self._is_repo_cached(_EN_TO_DRA_REPO) and self._is_repo_cached(_DRA_TO_EN_REPO)
+        settings = get_settings()
+        return (
+            self._is_repo_cached(_EN_TO_DRA_REPO) and self._is_repo_cached(_DRA_TO_EN_REPO)
+        ) or bool(settings.allow_model_download)
 
     def _get_model(self, repo_id: str):
         if repo_id not in LocalProtectedTranslationProvider._loaded_models:
             from transformers import MarianMTModel, MarianTokenizer
 
-            tok = MarianTokenizer.from_pretrained(repo_id, local_files_only=True)
-            mod = MarianMTModel.from_pretrained(repo_id, local_files_only=True)
+            hub_dir = self._hf_cache_dir()
+            hub_dir.mkdir(parents=True, exist_ok=True)
+            local_only = not (
+                bool(get_settings().allow_model_download) and not self._is_repo_cached(repo_id)
+            )
+            tok = MarianTokenizer.from_pretrained(
+                repo_id,
+                cache_dir=str(hub_dir),
+                local_files_only=local_only,
+            )
+            mod = MarianMTModel.from_pretrained(
+                repo_id,
+                cache_dir=str(hub_dir),
+                local_files_only=local_only,
+            )
             LocalProtectedTranslationProvider._loaded_models[repo_id] = (tok, mod)
         return LocalProtectedTranslationProvider._loaded_models[repo_id]
 

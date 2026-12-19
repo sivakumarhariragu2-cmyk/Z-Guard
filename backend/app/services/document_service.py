@@ -18,6 +18,7 @@ from app.models.document import (
     DocumentRecord,
     ExtractionRecord,
     RedactionRecord,
+    ShareLinkRecord,
     TranslatedArtifactRecord,
     VerificationRecord,
 )
@@ -178,6 +179,7 @@ def delete_document_by_id(db: Session, document_id: str) -> bool:
             red_path.unlink()
         db.delete(red_record)
     db.query(VerificationRecord).filter(VerificationRecord.document_id == document_id).delete()
+    db.query(ShareLinkRecord).filter(ShareLinkRecord.document_id == document_id).delete()
     tr_art = (
         db.query(TranslatedArtifactRecord)
         .filter(TranslatedArtifactRecord.document_id == document_id)
@@ -221,6 +223,7 @@ def clear_all_documents(db: Session) -> int:
             Path(tr_art.output_path).unlink()
         db.delete(tr_art)
     db.query(VerificationRecord).delete()
+    db.query(ShareLinkRecord).delete()
     db.query(DetectionRecord).delete()
     db.query(ExtractionRecord).delete()
     db.commit()

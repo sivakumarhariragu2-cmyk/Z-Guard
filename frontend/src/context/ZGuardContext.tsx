@@ -8,6 +8,9 @@ import type {
   DuplicateMatchState,
   ExtractOptions,
   NavSectionId,
+  ShareLink,
+  ShareLinkCreateInput,
+  ShareLinkCreateResponse,
   VerificationCheck,
   WorkspaceReport,
   ZGuardDocument,
@@ -89,6 +92,10 @@ interface ZGuardContextValue {
   ) => void;
   regenerateAndVerifyProtection: (documentId: string) => Promise<void>;
   auditLogs: AuditEvent[];
+  shareLinks: ShareLink[];
+  refreshShareLinks: (documentId?: string) => Promise<void>;
+  createShareLink: (input: ShareLinkCreateInput) => Promise<ShareLinkCreateResponse>;
+  revokeShareLink: (shareId: string) => Promise<void>;
   workspaceReport: WorkspaceReport | null;
   refreshWorkspaceData: () => Promise<void>;
   recordAuditEvent: (
@@ -178,6 +185,7 @@ export const ZGuardProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const [backendHealthDetails, setBackendHealthDetails] = useState<BackendHealthDetails | null>(
     null
   );
+  const [shareLinks, setShareLinks] = useState<ShareLink[]>([]);
   const [workspaceReport, setWorkspaceReport] = useState<WorkspaceReport | null>(null);
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
@@ -228,12 +236,14 @@ export const ZGuardProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const refreshWorkspaceData = useCallback(async () => {
     try {
       const api = createZGuardApi(settings.apiBaseUrl);
-      const [docsOut, logsOut, reportOut] = await Promise.all([
+      const [docsOut, logsOut, reportOut, sharesOut] = await Promise.all([
         api.listDocuments(),
         api.listAuditLogs(),
         api.getWorkspaceReport(),
+        api.listShareLinks().catch(() => [] as ShareLink[]),
       ]);
 
+      setShareLinks(sharesOut);
       setWorkspaceReport(reportOut);
       setAuditLogs(
         logsOut.map((l) => ({
@@ -987,6 +997,7 @@ export const ZGuardProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     setDocuments([]);
     setActiveDocumentId(null);
     setDuplicateAlert(null);
+    setShareLinks([]);
     setUploadError(null);
     setUploadSuccessMessage(null);
     recordAuditEvent('WORKSPACE_CLEARED', 'warning', 'All documents cleared from local workspace.');
@@ -1250,6 +1261,35 @@ export const ZGuardProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     setSettings((prev) => ({ ...prev, ...partial }));
   }, []);
 
+  const refreshShareLinks = useCallback(
+    async (documentId?: string) => {
+      if (backendState !== 'connected') return;
+      const api = createZGuardApi(settings.apiBaseUrl);
+      const links = await api.listShareLinks(documentId);
+      setShareLinks(links);
+    },
+    [backendState, settings.apiBaseUrl]
+  );
+
+  const createShareLink = useCallback(
+    async (input: ShareLinkCreateInput): Promise<ShareLinkCreateResponse> => {
+      const api = createZGuardApi(settings.apiBaseUrl);
+      const created = await api.createShareLink(input);
+      await refreshWorkspaceData();
+      return created;
+    },
+    [settings.apiBaseUrl, refreshWorkspaceData]
+  );
+
+  const revokeShareLink = useCallback(
+    async (shareId: string): Promise<void> => {
+      const api = createZGuardApi(settings.apiBaseUrl);
+      await api.revokeShareLink(shareId);
+      await refreshWorkspaceData();
+    },
+    [settings.apiBaseUrl, refreshWorkspaceData]
+  );
+
   const value: ZGuardContextValue = {
     activeSection,
     setActiveSection,
@@ -1284,6 +1324,10 @@ export const ZGuardProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     navigateToDetectionReview,
     regenerateAndVerifyProtection,
     auditLogs,
+    shareLinks,
+    refreshShareLinks,
+    createShareLink,
+    revokeShareLink,
     workspaceReport,
     refreshWorkspaceData,
     recordAuditEvent,

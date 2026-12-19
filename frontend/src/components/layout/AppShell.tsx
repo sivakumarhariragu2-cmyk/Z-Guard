@@ -6,6 +6,7 @@ import {
   Menu,
   ScanSearch,
   Settings,
+  Share2,
   ShieldAlert,
   ShieldCheck,
   User,
@@ -29,6 +30,7 @@ export const NAV_ITEMS: {
   { id: 'scanner', label: 'Privacy Scanner', subtitle: 'Extraction, OCR & PII', icon: ScanSearch },
   { id: 'protection', label: 'Protection Center', subtitle: 'Review, Mask & Redact', icon: ShieldAlert },
   { id: 'verification', label: 'Verification', subtitle: 'Integrity & Residual Checks', icon: ShieldCheck },
+  { id: 'sharing', label: 'Secure Sharing', subtitle: 'Verified Time-Limited Links', icon: Share2 },
   { id: 'reports', label: 'Reports & Audit', subtitle: 'Compliance & Export', icon: FileBarChart2 },
 ];
 

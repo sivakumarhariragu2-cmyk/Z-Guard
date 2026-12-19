@@ -1,8 +1,10 @@
 from dataclasses import dataclass
 import io
+import logging
 from pathlib import Path
 import re
 from typing import Iterable, List, Optional
+import unicodedata
 import uuid
 import zipfile
 import cv2
@@ -14,6 +16,8 @@ import pymupdf
 from app.core.security import build_safe_storage_path
 from app.models.document import DetectionRecord
 from app.services.ocr.router import OcrRouter
+
+logger = logging.getLogger("zguard.redactor")
 
 
 class RedactionError(ValueError):
@@ -244,40 +248,264 @@ def _redact_pdf(
     )
 
 
+_DOCX_INVISIBLE_CHARS = {"\u200b", "\u200c", "\u200d", "\ufeff", "\u00ad"}
+_DOCX_PUNCT_TRANSLATION = {
+    "\u2010": "-",
+    "\u2011": "-",
+    "\u2012": "-",
+    "\u2013": "-",
+    "\u2014": "-",
+    "\u2015": "-",
+    "\u2212": "-",
+    "\u2018": "'",
+    "\u2019": "'",
+    "\u201c": '"',
+    "\u201d": '"',
+}
+
+
+def _paragraph_text_segments(paragraph) -> list[tuple[object, str, str]]:
+    """
+    Return ordered XML text-producing segments inside a paragraph:
+    - <w:t> elements (actual text runs, hyperlinks, SDTs)
+    - <w:br>/<w:cr> elements represented as '\\n'
+    - <w:tab> elements represented as '\\t'
+    This ensures offset alignment matches python-docx's paragraph.text extraction.
+    """
+    elems = paragraph._element.xpath(
+        ".//*[local-name()='t' or local-name()='br' or local-name()='cr' or local-name()='tab']"
+    )
+    segments: list[tuple[object, str, str]] = []
+    for el in elems:
+        tag = el.tag.rsplit("}", 1)[-1]
+        if tag == "t":
+            segments.append((el, "t", el.text or ""))
+        elif tag in {"br", "cr"}:
+            segments.append((el, "br", "\n"))
+        elif tag == "tab":
+            segments.append((el, "tab", "\t"))
+    return segments
+
+
+def _normalize_with_map(raw: str) -> tuple[str, list[int], list[int]]:
+    """
+    Apply Unicode NFKC normalization, smart-quote/dash normalization, invisible-char
+    stripping, and whitespace collapsing while tracking exact original character bounds.
+    """
+    norm_chars: list[str] = []
+    starts: list[int] = []
+    ends: list[int] = []
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if ch in _DOCX_INVISIBLE_CHARS:
+            i += 1
+            continue
+        if ch.isspace() or ch == "\u00a0":
+            j = i + 1
+            while j < n and (
+                raw[j].isspace() or raw[j] == "\u00a0" or raw[j] in _DOCX_INVISIBLE_CHARS
+            ):
+                j += 1
+            if norm_chars:
+                norm_chars.append(" ")
+                starts.append(i)
+                ends.append(j)
+            i = j
+        else:
+            mapped = unicodedata.normalize("NFKC", ch)
+            for mch in mapped:
+                mch = _DOCX_PUNCT_TRANSLATION.get(mch, mch)
+                if mch in _DOCX_INVISIBLE_CHARS:
+                    continue
+                if mch.isspace() or mch == "\u00a0":
+                    if norm_chars and norm_chars[-1] != " ":
+                        norm_chars.append(" ")
+                        starts.append(i)
+                        ends.append(i + 1)
+                else:
+                    norm_chars.append(mch)
+                    starts.append(i)
+                    ends.append(i + 1)
+            i += 1
+    while norm_chars and norm_chars[-1] == " ":
+        norm_chars.pop()
+        starts.pop()
+        ends.pop()
+    return "".join(norm_chars), starts, ends
+
+
+def _normalize_target_for_match(target: str) -> str:
+    norm_str, _, _ = _normalize_with_map(target)
+    return norm_str
+
+
+def _apply_span_replacement(segments: list[tuple[object, str, str]], idx: int, end_idx: int, replacement: str) -> None:
+    cursor = 0
+    replaced_started = False
+    for el, kind, txt in segments:
+        r_len = len(txt)
+        r_start = cursor
+        r_end = cursor + r_len
+        cursor = r_end
+
+        if r_end <= idx or r_start >= end_idx:
+            continue
+
+        local_start = max(0, idx - r_start)
+        local_end = min(r_len, end_idx - r_start)
+        if kind == "t":
+            new_txt = txt[:local_start] + (replacement if not replaced_started else "") + txt[local_end:]
+            el.text = new_txt
+            if new_txt and (new_txt[0].isspace() or new_txt[-1].isspace()):
+                el.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+            replaced_started = True
+        else:
+            # Remove covered <w:br/> / <w:cr/> / <w:tab/> elements inside the redacted span
+            parent = el.getparent()
+            if not replaced_started and replacement:
+                # Replace leading break/tab in-place with a <w:t> node so replacement isn't lost
+                t_tag = el.tag.rsplit("}", 1)[0] + "}t" if "}" in el.tag else "t"
+                from lxml import etree
+
+                t_el = etree.Element(t_tag)
+                t_el.text = replacement
+                if replacement[0].isspace() or replacement[-1].isspace():
+                    t_el.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+                if parent is not None:
+                    parent.replace(el, t_el)
+                replaced_started = True
+            elif parent is not None:
+                parent.remove(el)
+
+
+def _find_normalized_span(full_text: str, target: str) -> tuple[int, int] | None:
+    idx = full_text.find(target)
+    if idx != -1:
+        return idx, idx + len(target)
+
+    norm_target = _normalize_target_for_match(target)
+    if not norm_target:
+        return None
+    norm_full, starts, ends = _normalize_with_map(full_text)
+    n_idx = norm_full.find(norm_target)
+    if n_idx == -1 and len(norm_target) >= 8:
+        # Case-insensitive fallback if capitalization drifted cleanly across equal-length BMP chars
+        norm_full_low = "".join(c.lower() for c in norm_full)
+        norm_target_low = "".join(c.lower() for c in norm_target)
+        if len(norm_full_low) == len(norm_full) and len(norm_target_low) == len(norm_target):
+            n_idx = norm_full_low.find(norm_target_low)
+    if n_idx == -1:
+        return None
+    return starts[n_idx], ends[n_idx + len(norm_target) - 1]
+
+
 def _replace_in_paragraph_runs(paragraph, target: str, replacement: str) -> int:
     """
-    Replace target across possibly-split Word runs (<w:r>) while preserving run formatting.
-    Returns number of replacements made.
+    Replace target across possibly-split Word runs (<w:r>), <w:br/>, <w:tab/>, or XML <w:t> nodes
+    while preserving run formatting and structure outside the matched span.
     """
-    if not paragraph.runs:
+    if not target:
         return 0
     count = 0
     while True:
-        full_text = "".join(r.text for r in paragraph.runs)
-        idx = full_text.find(target)
-        if idx == -1:
+        segments = _paragraph_text_segments(paragraph)
+        if not segments:
             break
-        end_idx = idx + len(target)
-        cursor = 0
-        replaced_started = False
-        for run in paragraph.runs:
-            r_len = len(run.text)
-            r_start = cursor
-            r_end = cursor + r_len
-            cursor = r_end
-
-            if r_end <= idx or r_start >= end_idx:
-                continue
-
-            local_start = max(0, idx - r_start)
-            local_end = min(r_len, end_idx - r_start)
-            if not replaced_started:
-                run.text = run.text[:local_start] + replacement + run.text[local_end:]
-                replaced_started = True
-            else:
-                run.text = run.text[:local_start] + run.text[local_end:]
+        full_text = "".join(txt for _, _, txt in segments)
+        span = _find_normalized_span(full_text, target)
+        if span is None:
+            break
+        _apply_span_replacement(segments, span[0], span[1], replacement)
         count += 1
     return count
+
+
+def _replace_across_paragraphs(paragraphs: list, target: str, replacement: str) -> int:
+    """
+    Match target spanning consecutive paragraphs (e.g., multi-line address split across
+    table cell paragraphs or body paragraphs) using Unicode & whitespace normalized mapping.
+    """
+    norm_target = _normalize_target_for_match(target)
+    if not norm_target or len(paragraphs) < 2:
+        return 0
+    count = 0
+    while True:
+        p_texts: list[str] = []
+        p_segments: list[list[tuple[object, str, str]]] = []
+        for p in paragraphs:
+            segs = _paragraph_text_segments(p)
+            p_segments.append(segs)
+            p_texts.append("".join(txt for _, _, txt in segs))
+
+        # Join non-empty paragraphs with single spaces while tracking character offsets per paragraph
+        combined_parts: list[str] = []
+        para_spans: list[tuple[int, int, int]] = []  # (p_idx, comb_start, comb_end)
+        cur = 0
+        for p_idx, raw in enumerate(p_texts):
+            if not raw.strip():
+                continue
+            if combined_parts:
+                combined_parts.append(" ")
+                cur += 1
+            para_spans.append((p_idx, cur, cur + len(raw)))
+            combined_parts.append(raw)
+            cur += len(raw)
+
+        combined = "".join(combined_parts)
+        span = _find_normalized_span(combined, target)
+        if span is None:
+            break
+        c_start, c_end = span
+
+        first_placed = False
+        for p_idx, p_start, p_end in para_spans:
+            if p_end <= c_start or p_start >= c_end:
+                continue
+            local_start = max(0, c_start - p_start)
+            local_end = min(p_end - p_start, c_end - p_start)
+            rep_here = replacement if not first_placed else ""
+            _apply_span_replacement(p_segments[p_idx], local_start, local_end, rep_here)
+            first_placed = True
+        if not first_placed:
+            break
+        count += 1
+    return count
+
+
+def _iter_table_paragraph_groups(table):
+    for row in table.rows:
+        for cell in row.cells:
+            if cell.paragraphs:
+                yield list(cell.paragraphs)
+            for nested in cell.tables:
+                yield from _iter_table_paragraph_groups(nested)
+
+
+_PURE_FIELD_LABEL_RE = re.compile(
+    r"^(?:permanent|present|current|office|branch|residential|mailing|home|shipping|billing)?\s*"
+    r"(?:address|addr|location|pin|pincode|email|phone|mobile|passport|aadhaar|pan|ifsc|name)\s*:?$",
+    re.IGNORECASE,
+)
+
+
+def _docx_target_variants(det: DetectionRecord) -> list[str]:
+    """Build ordered target strings, including pipe-separated value segments for legacy table detections."""
+    variants: list[str] = []
+    for base in _candidate_targets(det):
+        if base and base not in variants:
+            variants.append(base)
+        if base and "|" in base:
+            segs = [s.strip() for s in base.split("|") if s.strip()]
+            value_segs = [s for s in segs if not _PURE_FIELD_LABEL_RE.fullmatch(s)]
+            cand_segs = value_segs or segs
+            # Prefer segments containing digits/PIN or longest content
+            cand_segs.sort(key=lambda s: (bool(re.search(r"\b[1-9]\d{5}\b", s)), len(s)), reverse=True)
+            for seg in cand_segs:
+                if len(seg) >= 6 and seg not in variants:
+                    variants.append(seg)
+    return variants
 
 
 def _iter_table_paragraphs(table):
@@ -327,10 +555,48 @@ def _redact_docx(
 
     total_replacements = 0
     matched_det_ids: set[str] = set()
+    det_variants = {det.id: _docx_target_variants(det) for det in approved_dets}
+    ordered_dets = sorted(
+        approved_dets,
+        key=lambda d: max((len(t) for t in det_variants.get(d.id, [])), default=0),
+        reverse=True,
+    )
+
+    # Pass 1: Paragraph & run-level replacement (with normalized Unicode/whitespace + <w:br>/<w:tab>/<w:t>)
     for p in _iter_all_docx_paragraphs(doc):
-        for det in approved_dets:
-            for target in _candidate_targets(det):
+        for det in ordered_dets:
+            for target in det_variants.get(det.id, []):
                 replaced = _replace_in_paragraph_runs(p, target, _mask_token(det))
+                if replaced > 0:
+                    total_replacements += replaced
+                    matched_det_ids.add(det.id)
+                    break
+
+    # Pass 2: Multi-paragraph replacement across table cells and consecutive body paragraphs
+    para_groups: list[list] = [list(doc.paragraphs)]
+    for t in doc.tables:
+        para_groups.extend(_iter_table_paragraph_groups(t))
+    for section in doc.sections:
+        for hf in (
+            section.header,
+            section.first_page_header,
+            section.even_page_header,
+            section.footer,
+            section.first_page_footer,
+            section.even_page_footer,
+        ):
+            if hf is not None:
+                if hf.paragraphs:
+                    para_groups.append(list(hf.paragraphs))
+                for t in hf.tables:
+                    para_groups.extend(_iter_table_paragraph_groups(t))
+
+    for group in para_groups:
+        if len(group) < 2:
+            continue
+        for det in ordered_dets:
+            for target in det_variants.get(det.id, []):
+                replaced = _replace_across_paragraphs(group, target, _mask_token(det))
                 if replaced > 0:
                     total_replacements += replaced
                     matched_det_ids.add(det.id)
@@ -372,13 +638,28 @@ def _redact_docx(
                 data = xml_text.encode("utf-8")
             zout.writestr(item, data)
 
-    unmatched_docx = [det.label for det in approved_dets if det.id not in matched_det_ids]
+    unmatched_docx = [
+        f"{det.label} ({det.location})" for det in approved_dets if det.id not in matched_det_ids
+    ]
     if total_replacements == 0 or unmatched_docx:
+        # Log structural diagnostics only; never emit raw sensitive values or page contents
+        for det in approved_dets:
+            if det.id not in matched_det_ids:
+                logger.warning(
+                    "DOCX redaction miss doc_id=%s det_id=%s category=%s label=%r raw_len=%d variant_lens=%s",
+                    document_id,
+                    det.id,
+                    det.category,
+                    det.label,
+                    len(det.raw_value or ""),
+                    [len(v) for v in det_variants.get(det.id, [])],
+                )
         if output_path.exists():
             output_path.unlink()
         raise RedactionError(
-            "Could not locate matching text in the DOCX package for required redaction(s): "
+            "Manual review required: could not locate matching text in the DOCX package for required redaction(s): "
             + (", ".join(unmatched_docx) or "all approved detections")
+            + ". Edit or verify the detected text in the Human Review Queue before redacting."
         )
 
     return UniversalRedactionResult(

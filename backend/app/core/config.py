@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 from typing import List
 from pydantic import Field
@@ -11,6 +12,8 @@ class Settings(BaseSettings):
     app_version: str = "0.1.0"
     database_url: str = "sqlite:///./zguard.db"
     storage_dir: str = "./storage"
+    model_cache_dir: str = ""
+    allow_model_download: bool = False
     max_upload_mb: int = 25
     allowed_extensions: str = "pdf,docx,png,jpg,jpeg,txt,csv,json,md"
     cors_origins: str = (
@@ -48,6 +51,45 @@ class Settings(BaseSettings):
         path = Path(self.storage_dir).resolve()
         path.mkdir(parents=True, exist_ok=True)
         return path
+
+    @property
+    def resolved_easyocr_cache_dir(self) -> Path:
+        backend_root = Path(__file__).resolve().parents[2]
+        local_cache = backend_root / ".ocr_cache"
+        if (local_cache / "tamil.pth").exists() and (local_cache / "craft_mlt_25k.pth").exists():
+            return local_cache
+
+        bundled = Path("/opt/zguard-models/easyocr")
+        if (bundled / "tamil.pth").exists() and (bundled / "craft_mlt_25k.pth").exists():
+            return bundled
+
+        if self.model_cache_dir and self.model_cache_dir.strip():
+            return Path(self.model_cache_dir.strip()).resolve() / "easyocr"
+
+        env_easyocr = os.environ.get("EASYOCR_MODULE_PATH", "").strip()
+        if env_easyocr:
+            return Path(env_easyocr).resolve() / "model"
+
+        return Path.home() / ".EasyOCR" / "model"
+
+    @property
+    def resolved_hf_hub_cache_dir(self) -> Path:
+        env_hub = os.environ.get("HF_HUB_CACHE", "").strip()
+        if env_hub:
+            return Path(env_hub).resolve()
+
+        env_hf_home = os.environ.get("HF_HOME", "").strip()
+        if env_hf_home:
+            return Path(env_hf_home).resolve() / "hub"
+
+        if self.model_cache_dir and self.model_cache_dir.strip():
+            return Path(self.model_cache_dir.strip()).resolve() / "huggingface" / "hub"
+
+        bundled = Path("/opt/zguard-models/huggingface/hub")
+        if bundled.exists():
+            return bundled
+
+        return Path.home() / ".cache" / "huggingface" / "hub"
 
     @property
     def is_sarvam_configured(self) -> bool:

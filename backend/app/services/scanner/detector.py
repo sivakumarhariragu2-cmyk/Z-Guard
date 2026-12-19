@@ -404,7 +404,7 @@ def scan_page_text(
             True,
         )
 
-    pin_line_re = re.compile(r"([^\n]{8,140}\b[1-9]\d{5}\b[^\n]{0,30})")
+    pin_line_re = re.compile(r"([^\n|]{8,140}\b[1-9]\d{5}\b[^\n|]{0,30})")
     for m in pin_line_re.finditer(text):
         line_txt = m.group(1).strip()
         if _ADDR_CUE_RE.search(line_txt):

@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+import uuid
 from sqlalchemy import DateTime, Float, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -127,6 +128,29 @@ class TranslatedArtifactRecord(Base):
     residual_issues_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     stage_timings_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False
+    )
+
+
+class ShareLinkRecord(Base):
+    __tablename__ = "share_links"
+
+    id: Mapped[str] = mapped_column(
+        String(64), primary_key=True, default=lambda: f"shr-{uuid.uuid4().hex[:12]}"
+    )
+    document_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    artifact_variant: Mapped[str] = mapped_column(String(16), default="original", nullable=False)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
+    token_prefix: Mapped[str] = mapped_column(String(16), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    max_accesses: Mapped[int] = mapped_column(Integer, nullable=False)
+    access_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    password_protected: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    password_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    revoked: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_accessed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False
     )

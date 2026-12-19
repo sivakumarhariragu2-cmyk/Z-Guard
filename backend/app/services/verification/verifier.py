@@ -866,9 +866,11 @@ def _verify_docx(
     )
 
     t_scan = time.perf_counter()
+    all_text_norm = re.sub(r"[\s\u00a0]+", " ", all_text)
     for det in approved_dets:
         for target in det_targets_map.get(det.id, []):
-            if target and target in all_text:
+            t_norm = re.sub(r"[\s\u00a0]+", " ", target).strip() if target else ""
+            if target and (target in all_text or (len(t_norm) >= 6 and t_norm in all_text_norm)):
                 preview = _mask_residual_value(det.category, target)
                 residual_issues.append(
                     ResidualIssueDetail(
