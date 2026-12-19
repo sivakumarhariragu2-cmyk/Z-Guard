@@ -28,8 +28,8 @@ RUN pip install --upgrade pip && \
     pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.2.0" && \
     pip install --extra-index-url https://download.pytorch.org/whl/cpu -r requirements.txt
 
-# Pre-download compact EasyOCR English/Tamil weights (~285 MB) outside /data so they are never shadowed by disk mount
-ARG PRELOAD_EASYOCR_TAMIL=1
+# Optional build-time preload (disabled by default so Docker builds stay lightweight and never fail on EasyOCR downloads)
+ARG PRELOAD_EASYOCR_TAMIL=0
 RUN if [ "$PRELOAD_EASYOCR_TAMIL" = "1" ]; then \
       mkdir -p /opt/zguard-models/easyocr && \
       python -c "import easyocr; easyocr.Reader(['ta'], gpu=False, model_storage_directory='/opt/zguard-models/easyocr', download_enabled=True, verbose=False)"; \

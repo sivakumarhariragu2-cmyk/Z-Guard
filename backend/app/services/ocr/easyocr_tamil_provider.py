@@ -30,6 +30,19 @@ class EasyOcrTamilProvider(OcrProvider):
         settings = get_settings()
         return self._has_cached_weights(self._cache_dir()) or bool(settings.allow_model_download)
 
+    def unavailable_reason(self) -> str:
+        if importlib.util.find_spec("easyocr") is None:
+            return (
+                "EasyOCR package is not installed; Tamil local OCR is unavailable. "
+                "Use Sarvam Cloud OCR or install easyocr."
+            )
+        return (
+            f"EasyOCR Tamil model weights are not available in '{self._cache_dir()}' "
+            "(ZGUARD_ALLOW_MODEL_DOWNLOAD=false). Mount preloaded Tamil weights under "
+            "ZGUARD_MODEL_CACHE_DIR, enable ZGUARD_ALLOW_MODEL_DOWNLOAD=true, or use "
+            "Sarvam Cloud OCR / other available OCR engines."
+        )
+
     def _get_reader(self):
         if EasyOcrTamilProvider._reader is None:
             import os
@@ -60,7 +73,7 @@ class EasyOcrTamilProvider(OcrProvider):
                 engine=self.name,
                 text="",
                 needs_review=True,
-                warnings=["EasyOCR Tamil model is not available in cache."],
+                warnings=[self.unavailable_reason()],
             )
 
         import torch

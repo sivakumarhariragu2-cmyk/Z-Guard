@@ -67,13 +67,24 @@ class OcrRouter:
         enable_tamil: bool = True,
         enable_handwriting: bool = True,
     ) -> OcrResult:
+        fallback_warnings: List[str] = []
         if preferred_engine:
             for p in self.providers:
-                if p.name == preferred_engine and p.is_available():
-                    return p.recognize(image_rgb)
+                if p.name == preferred_engine:
+                    if p.is_available():
+                        return p.recognize(image_rgb)
+                    if preferred_engine == self.tamil.name:
+                        fallback_warnings.append(self.tamil.unavailable_reason())
+                    else:
+                        fallback_warnings.append(
+                            f"Requested OCR provider '{preferred_engine}' is unavailable; falling back to available OCR engines."
+                        )
+                    break
 
         has_rapid = self.rapid.is_available()
         has_tamil = enable_tamil and self.tamil.is_available()
+        if enable_tamil and not has_tamil and not fallback_warnings:
+            fallback_warnings.append(self.tamil.unavailable_reason())
         if has_rapid and has_tamil:
             with ThreadPoolExecutor(max_workers=2) as pool:
                 f_rapid = pool.submit(self.rapid.recognize, image_rgb)
@@ -86,7 +97,7 @@ class OcrRouter:
 
         merged_lines: List[OcrLine] = []
         engines_used: set[str] = set()
-        warnings: List[str] = []
+        warnings: List[str] = list(fallback_warnings)
         handwriting_flagged = False
 
         # 1. Collect strong Tamil lines from EasyOCR(ta)
@@ -168,19 +179,33 @@ class OcrRouter:
                 engines_used.add("trocr_handwritten")
                 handwriting_flagged = True
 
+        # 4. Fallback to Tesseract if available and no lines have been extracted yet
+        if not merged_lines and self.tesseract.is_available():
+            tess_res = self.tesseract.recognize(image_rgb)
+            if tess_res.text:
+                merged_lines.append(
+                    OcrLine(
+                        text=tess_res.text,
+                        confidence=tess_res.average_confidence or 0.65,
+                        bbox=None,
+                    )
+                )
+                engines_used.add("tesseract")
+
         # Sort lines top-to-bottom, left-to-right for natural reading order
         merged_lines.sort(
             key=lambda ln: (_bbox_rect(ln.bbox)[1], _bbox_rect(ln.bbox)[0]) if ln.bbox else (0.0, 0.0)
         )
 
         if not merged_lines:
+            warnings.append("No readable text detected by OCR/handwriting engines.")
             return OcrResult(
                 engine="+".join(sorted(engines_used)) or "none",
                 text="",
                 lines=[],
                 average_confidence=0.0,
                 needs_review=True,
-                warnings=["No readable text detected by OCR/handwriting engines."],
+                warnings=warnings,
             )
 
         confs = [ln.confidence for ln in merged_lines]

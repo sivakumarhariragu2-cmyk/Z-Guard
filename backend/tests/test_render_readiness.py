@@ -1,9 +1,15 @@
 from pathlib import Path
-from sqlalchemy import text
+from fastapi.testclient import TestClient
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+from sqlalchemy import create_engine, text
+from sqlalchemy.orm import sessionmaker
 
-from app.core.config import Settings
-from app.database.session import create_db_engine
+from app.core.config import Settings, get_settings
+from app.database.session import Base, create_db_engine, get_db
+from app.main import create_app
 from app.services.ocr.easyocr_tamil_provider import EasyOcrTamilProvider
+from app.services.ocr.router import OcrRouter
 from app.services.ocr.trocr_handwriting_provider import TrOcrHandwritingProvider
 from app.services.protection.translator import LocalProtectedTranslationProvider
 
@@ -37,3 +43,80 @@ def test_model_cache_resolution_uses_persistent_model_cache_dir(tmp_path: Path, 
     assert isinstance(EasyOcrTamilProvider().is_available(), bool)
     assert isinstance(TrOcrHandwritingProvider().is_available(), bool)
     assert isinstance(LocalProtectedTranslationProvider().is_configured(), bool)
+
+
+def test_dockerfile_disables_easyocr_preload_by_default():
+    dockerfile = Path(__file__).resolve().parents[1] / "Dockerfile"
+    content = dockerfile.read_text(encoding="utf-8")
+    assert "ARG PRELOAD_EASYOCR_TAMIL=0" in content
+
+
+def test_backend_starts_and_falls_back_cleanly_without_easyocr_tamil_weights(
+    tmp_path: Path, monkeypatch
+):
+    empty_cache = tmp_path / "empty_easyocr"
+    empty_cache.mkdir(parents=True, exist_ok=True)
+    test_settings = Settings(
+        database_url=f"sqlite:///{tmp_path / 'zguard.db'}",
+        storage_dir=str(tmp_path / "storage"),
+        model_cache_dir=str(tmp_path / "models"),
+        allow_model_download=False,
+    )
+
+    monkeypatch.setattr(
+        "app.services.ocr.easyocr_tamil_provider.get_settings",
+        lambda: test_settings,
+    )
+    monkeypatch.setattr(
+        Settings,
+        "resolved_easyocr_cache_dir",
+        property(lambda self: empty_cache),
+    )
+
+    provider = EasyOcrTamilProvider()
+    assert provider.is_available() is False
+
+    # Direct provider call must not silently download and must provide an actionable warning
+    blank = np.full((64, 160, 3), 255, dtype=np.uint8)
+    direct = provider.recognize(blank)
+    assert direct.needs_review is True
+    assert direct.text == ""
+    assert any("ZGUARD_ALLOW_MODEL_DOWNLOAD=false" in w for w in direct.warnings)
+
+    # Router preserves RapidOCR while returning actionable EasyOCR unavailability warning
+    img = Image.new("RGB", (520, 140), "white")
+    draw = ImageDraw.Draw(img)
+    draw.text((24, 42), "ZGUARD PUBLIC DOC 2026", fill="black", font=ImageFont.load_default(size=28))
+    router_res = OcrRouter().run_ocr(np.array(img))
+    assert "rapidocr" in router_res.engine or "trocr" in router_res.engine
+    assert "ZGUARD" in router_res.text.upper()
+    assert any("EasyOCR Tamil model weights" in w for w in router_res.warnings)
+
+    # Health endpoint and FastAPI startup still succeed cleanly
+    engine = create_engine(
+        test_settings.database_url, connect_args={"check_same_thread": False}, future=True
+    )
+    TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine, future=True)
+    Base.metadata.create_all(bind=engine)
+    app = create_app()
+
+    def _override_db():
+        db = TestingSessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = _override_db
+    app.dependency_overrides[get_settings] = lambda: test_settings
+    monkeypatch.setattr("app.api.routes.health.get_settings", lambda: test_settings)
+
+    with TestClient(app) as client:
+        res = client.get("/api/v1/health")
+        assert res.status_code == 200
+        body = res.json()
+        assert body["status"] == "ok"
+        assert body["engines"]["easyocr_tamil"] is False
+        assert body["engines"]["rapidocr"] is True
+
+    engine.dispose()
