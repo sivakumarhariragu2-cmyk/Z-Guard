@@ -120,6 +120,20 @@ def test_dockerfile_does_not_initialize_or_download_ocr_or_ai_models():
         assert pattern not in content, f"Dockerfile must not initialize/download models: {pattern}"
 
 
+def test_dockerfile_includes_required_runtime_libraries_and_prefers_headless_opencv():
+    backend_dir = Path(__file__).resolve().parents[1]
+    dockerfile = (backend_dir / "Dockerfile").read_text(encoding="utf-8")
+    reqs = (backend_dir / "requirements.txt").read_text(encoding="utf-8").splitlines()
+
+    for pkg in ("libgl1", "libglib2.0-0", "libgomp1", "fonts-noto-core", "tesseract-ocr"):
+        assert pkg in dockerfile, f"Missing required runtime system package in Dockerfile: {pkg}"
+
+    assert "--no-install-recommends" in dockerfile
+    assert "opencv-python-headless" in dockerfile
+    assert any(line.strip().startswith("opencv-python-headless") for line in reqs)
+    assert not any(line.strip().startswith("opencv-python==") or line.strip().startswith("opencv-python>") for line in reqs)
+
+
 def test_backend_starts_and_falls_back_cleanly_without_easyocr_tamil_weights(
     tmp_path: Path, monkeypatch
 ):

@@ -18,15 +18,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     tesseract-ocr \
     tesseract-ocr-eng \
     tesseract-ocr-tam \
+    libgl1 \
     libglib2.0-0 \
     libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 
-# Install CPU-only PyTorch first to avoid pulling multi-GB CUDA wheels
+# Install CPU-only PyTorch first, install requirements, and ensure opencv-python-headless owns cv2 without GUI bloat
 COPY requirements.txt ./
 RUN pip install --upgrade pip && \
     pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.2.0" && \
-    pip install --extra-index-url https://download.pytorch.org/whl/cpu -r requirements.txt
+    pip install --extra-index-url https://download.pytorch.org/whl/cpu -r requirements.txt && \
+    pip uninstall -y opencv-python || true && \
+    pip install --no-deps --force-reinstall "opencv-python-headless>=4.9.0"
 
 # Copy only application code (never .env, *.db, storage, or local caches).
 # OCR and translation models initialize lazily at runtime per ZGUARD_ALLOW_MODEL_DOWNLOAD.
