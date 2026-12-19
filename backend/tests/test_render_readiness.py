@@ -9,6 +9,7 @@ from app.core.config import Settings, get_settings
 from app.database.session import Base, create_db_engine, get_db
 from app.main import create_app
 from app.services.ocr.easyocr_tamil_provider import EasyOcrTamilProvider
+from app.services.ocr.rapidocr_provider import RapidOcrProvider
 from app.services.ocr.router import OcrRouter
 from app.services.ocr.trocr_handwriting_provider import TrOcrHandwritingProvider
 from app.services.protection.translator import LocalProtectedTranslationProvider
@@ -25,6 +26,64 @@ def test_sqlite_engine_creates_missing_parent_directory(tmp_path: Path):
 
     assert db_file.parent.exists()
     assert str(mode).lower() == "wal"
+
+
+def test_ocr_providers_initialize_lazily_and_fallback_on_init_failure(monkeypatch):
+    monkeypatch.setattr(RapidOcrProvider, "_engine", None)
+    monkeypatch.setattr(EasyOcrTamilProvider, "_reader", None)
+
+    # Instantiating router/providers must NOT eagerly initialize OCR models
+    router = OcrRouter()
+    assert RapidOcrProvider._engine is None
+    assert EasyOcrTamilProvider._reader is None
+
+    def _boom(_self):
+        raise RuntimeError("ONNX weights missing")
+
+    monkeypatch.setattr(RapidOcrProvider, "_get_engine", _boom)
+
+    sample = np.full((80, 220, 3), 255, dtype=np.uint8)
+    direct = RapidOcrProvider().recognize(sample)
+    assert direct.text == ""
+    assert direct.needs_review is True
+    assert any("RapidOCR could not initialize" in w for w in direct.warnings)
+
+    # Router catches RapidOCR failure, preserves warning, and falls back to other available providers
+    from app.services.ocr.base import OcrProvider, OcrResult
+
+    class _StubFallback(OcrProvider):
+        name = "tesseract"
+
+        def is_available(self) -> bool:
+            return True
+
+        def recognize(self, image_rgb: np.ndarray) -> OcrResult:
+            return OcrResult(engine=self.name, text="FALLBACK TEXT", average_confidence=0.82)
+
+    router.tesseract = _StubFallback()
+    monkeypatch.setattr(router.tamil, "is_available", lambda: False)
+    monkeypatch.setattr(router.trocr, "is_available", lambda: False)
+
+    res = router.run_ocr(sample)
+    assert res.text == "FALLBACK TEXT"
+    assert res.engine == "tesseract"
+    assert any("RapidOCR could not initialize" in w for w in res.warnings)
+
+    # When no fallback produces text, never report fake success
+    class _EmptyFallback(OcrProvider):
+        name = "tesseract"
+
+        def is_available(self) -> bool:
+            return False
+
+        def recognize(self, image_rgb: np.ndarray) -> OcrResult:
+            return OcrResult(engine=self.name, text="", needs_review=True)
+
+    router.tesseract = _EmptyFallback()
+    empty_res = router.run_ocr(sample)
+    assert empty_res.text == ""
+    assert empty_res.needs_review is True
+    assert any("RapidOCR could not initialize" in w for w in empty_res.warnings)
 
 
 def test_model_cache_resolution_uses_persistent_model_cache_dir(tmp_path: Path, monkeypatch):
@@ -45,10 +104,20 @@ def test_model_cache_resolution_uses_persistent_model_cache_dir(tmp_path: Path, 
     assert isinstance(LocalProtectedTranslationProvider().is_configured(), bool)
 
 
-def test_dockerfile_disables_easyocr_preload_by_default():
+def test_dockerfile_does_not_initialize_or_download_ocr_or_ai_models():
     dockerfile = Path(__file__).resolve().parents[1] / "Dockerfile"
     content = dockerfile.read_text(encoding="utf-8")
-    assert "ARG PRELOAD_EASYOCR_TAMIL=0" in content
+    forbidden_build_patterns = [
+        "RapidOCR(",
+        "easyocr.Reader(",
+        "from_pretrained(",
+        "download_enabled=True",
+        "TrOCRProcessor",
+        "MarianMTModel",
+        "PRELOAD_EASYOCR_TAMIL=1",
+    ]
+    for pattern in forbidden_build_patterns:
+        assert pattern not in content, f"Dockerfile must not initialize/download models: {pattern}"
 
 
 def test_backend_starts_and_falls_back_cleanly_without_easyocr_tamil_weights(

@@ -72,7 +72,11 @@ class OcrRouter:
             for p in self.providers:
                 if p.name == preferred_engine:
                     if p.is_available():
-                        return p.recognize(image_rgb)
+                        pref_res = p.recognize(image_rgb)
+                        if pref_res.lines or pref_res.text:
+                            return pref_res
+                        fallback_warnings.extend(pref_res.warnings)
+                        break
                     if preferred_engine == self.tamil.name:
                         fallback_warnings.append(self.tamil.unavailable_reason())
                     else:
@@ -81,8 +85,8 @@ class OcrRouter:
                         )
                     break
 
-        has_rapid = self.rapid.is_available()
-        has_tamil = enable_tamil and self.tamil.is_available()
+        has_rapid = self.rapid.is_available() and preferred_engine != self.rapid.name
+        has_tamil = enable_tamil and self.tamil.is_available() and preferred_engine != self.tamil.name
         if enable_tamil and not has_tamil and not fallback_warnings:
             fallback_warnings.append(self.tamil.unavailable_reason())
         if has_rapid and has_tamil:
@@ -98,6 +102,14 @@ class OcrRouter:
         merged_lines: List[OcrLine] = []
         engines_used: set[str] = set()
         warnings: List[str] = list(fallback_warnings)
+        if rapid_res and not rapid_res.lines and rapid_res.warnings:
+            for w in rapid_res.warnings:
+                if w not in warnings:
+                    warnings.append(w)
+        if tamil_res and not tamil_res.lines and tamil_res.warnings:
+            for w in tamil_res.warnings:
+                if w not in warnings:
+                    warnings.append(w)
         handwriting_flagged = False
 
         # 1. Collect strong Tamil lines from EasyOCR(ta)

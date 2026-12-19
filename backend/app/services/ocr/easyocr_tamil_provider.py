@@ -78,9 +78,20 @@ class EasyOcrTamilProvider(OcrProvider):
 
         import torch
 
-        reader = self._get_reader()
-        with torch.inference_mode():
-            raw = reader.readtext(image_rgb, canvas_size=1280, batch_size=8)
+        try:
+            reader = self._get_reader()
+            with torch.inference_mode():
+                raw = reader.readtext(image_rgb, canvas_size=1280, batch_size=8)
+        except Exception as exc:
+            return OcrResult(
+                engine=self.name,
+                text="",
+                needs_review=True,
+                warnings=[
+                    f"EasyOCR Tamil could not initialize or process this document ({type(exc).__name__}). "
+                    "Falling back to other available OCR engines."
+                ],
+            )
         if not raw:
             return OcrResult(
                 engine=self.name,

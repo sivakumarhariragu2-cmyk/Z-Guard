@@ -59,7 +59,10 @@ class TrOcrHandwritingProvider(OcrProvider):
             return []
         import torch
 
-        processor, model = self._get_model()
+        try:
+            processor, model = self._get_model()
+        except Exception:
+            return [""] * len(crops_rgb)
         out: List[str] = []
         with torch.inference_mode():
             for i in range(0, len(crops_rgb), batch_size):

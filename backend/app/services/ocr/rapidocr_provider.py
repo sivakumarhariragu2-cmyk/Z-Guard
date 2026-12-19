@@ -30,8 +30,19 @@ class RapidOcrProvider(OcrProvider):
                 warnings=["RapidOCR engine is not installed."],
             )
 
-        engine = self._get_engine()
-        raw_result, _ = engine(image_rgb)
+        try:
+            engine = self._get_engine()
+            raw_result, _ = engine(image_rgb)
+        except Exception as exc:
+            return OcrResult(
+                engine=self.name,
+                text="",
+                needs_review=True,
+                warnings=[
+                    f"RapidOCR could not initialize or process this document ({type(exc).__name__}). "
+                    "Falling back to other available OCR engines."
+                ],
+            )
         if not raw_result:
             return OcrResult(
                 engine=self.name,

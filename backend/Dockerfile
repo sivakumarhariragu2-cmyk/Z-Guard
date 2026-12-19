@@ -28,17 +28,8 @@ RUN pip install --upgrade pip && \
     pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.2.0" && \
     pip install --extra-index-url https://download.pytorch.org/whl/cpu -r requirements.txt
 
-# Optional build-time preload (disabled by default so Docker builds stay lightweight and never fail on EasyOCR downloads)
-ARG PRELOAD_EASYOCR_TAMIL=0
-RUN if [ "$PRELOAD_EASYOCR_TAMIL" = "1" ]; then \
-      mkdir -p /opt/zguard-models/easyocr && \
-      python -c "import easyocr; easyocr.Reader(['ta'], gpu=False, model_storage_directory='/opt/zguard-models/easyocr', download_enabled=True, verbose=False)"; \
-    fi
-
-# Smoke-check RapidOCR bundled ONNX engine
-RUN python -c "from rapidocr_onnxruntime import RapidOCR; RapidOCR()"
-
-# Copy only application code (never .env, *.db, storage, or local caches)
+# Copy only application code (never .env, *.db, storage, or local caches).
+# OCR and translation models initialize lazily at runtime per ZGUARD_ALLOW_MODEL_DOWNLOAD.
 COPY app ./app
 
 RUN mkdir -p /data/storage /data/models
