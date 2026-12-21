@@ -127,6 +127,9 @@ class DetectionOut(BaseModel):
     status: str
     edited_replacement: Optional[str] = None
     rejection_reason: Optional[str] = None
+    manual_bbox: Optional[List[float]] = None
+    visual_bbox: Optional[List[float]] = None
+    has_visual_bbox: bool = False
 
 
 class ScanResponse(BaseModel):
@@ -141,6 +144,7 @@ class DetectionReviewRequest(BaseModel):
     edited_replacement: Optional[str] = None
     rejection_reason: Optional[str] = None
     needs_review: Optional[bool] = None
+    manual_bbox: Optional[List[float]] = None
 
 
 class TranslateRequest(BaseModel):

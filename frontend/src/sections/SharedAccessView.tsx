@@ -44,6 +44,15 @@ export const SharedAccessView: React.FC<SharedAccessViewProps> = ({
   const [downloading, setDownloading] = useState(false);
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [downloadSuccess, setDownloadSuccess] = useState<string | null>(null);
+  const [unlockedImage, setUnlockedImage] = useState<{ url: string; filename: string } | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (unlockedImage?.url) {
+        URL.revokeObjectURL(unlockedImage.url);
+      }
+    };
+  }, [unlockedImage]);
 
   const loadShareInfo = useCallback(async () => {
     setLoading(true);
@@ -79,20 +88,32 @@ export const SharedAccessView: React.FC<SharedAccessViewProps> = ({
       setDownloading(true);
       try {
         const api = createZGuardApi(settings.apiBaseUrl);
-        const { blob, filename } = await api.downloadSharedDocument(
+        const { blob, filename, mimeType } = await api.downloadSharedDocument(
           token,
           info.password_protected ? password : undefined
         );
         const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = filename;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        URL.revokeObjectURL(url);
+        const isImage =
+          mimeType.startsWith('image/') ||
+          ['png', 'jpg', 'jpeg'].includes(info.artifact_format.toLowerCase());
         setPassword('');
-        setDownloadSuccess(`Downloaded verified protected file: ${filename}`);
+
+        if (isImage) {
+          setUnlockedImage((prev) => {
+            if (prev?.url) URL.revokeObjectURL(prev.url);
+            return { url, filename };
+          });
+          setDownloadSuccess(`Unlocked verified protected image: ${filename}`);
+        } else {
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = filename;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          URL.revokeObjectURL(url);
+          setDownloadSuccess(`Downloaded verified protected file: ${filename}`);
+        }
         await loadShareInfo();
       } catch (err) {
         setDownloadError(err instanceof Error ? err.message : 'Protected document download denied.');
@@ -235,13 +256,38 @@ export const SharedAccessView: React.FC<SharedAccessViewProps> = ({
               </div>
             )}
 
+            {unlockedImage && (
+              <div className="space-y-3 rounded-xl border border-emerald-500/35 bg-slate-950/80 p-3">
+                <div className="flex items-center justify-between gap-2 text-xs text-emerald-200">
+                  <span className="font-semibold">Verified Protected Image Preview</span>
+                  <a
+                    href={unlockedImage.url}
+                    download={unlockedImage.filename}
+                    className="inline-flex items-center gap-1 rounded-lg border border-emerald-400/40 bg-emerald-500/20 px-2.5 py-1 text-[11px] font-semibold text-emerald-100 hover:bg-emerald-500/30"
+                  >
+                    <Download className="h-3 w-3" />
+                    Download Image
+                  </a>
+                </div>
+                <img
+                  src={unlockedImage.url}
+                  alt="Verified Protected Shared Image"
+                  className="max-h-72 w-full rounded-lg border border-slate-800 object-contain bg-slate-900"
+                />
+              </div>
+            )}
+
             <button
               type="submit"
               disabled={!canDownload || downloading}
               className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-cyan-500/40 bg-cyan-500/20 px-4 py-2.5 text-sm font-semibold text-cyan-100 transition hover:bg-cyan-500/30 disabled:cursor-not-allowed disabled:opacity-45"
             >
               <Download className="h-4 w-4" />
-              {downloading ? 'Verifying & Downloading...' : 'Download Protected Document'}
+              {downloading
+                ? 'Verifying & Unlocking...'
+                : ['png', 'jpg', 'jpeg'].includes(info.artifact_format.toLowerCase())
+                  ? 'Unlock & View Protected Image'
+                  : 'Download Protected Document'}
             </button>
           </form>
         )}

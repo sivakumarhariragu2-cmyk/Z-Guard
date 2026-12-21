@@ -17,6 +17,7 @@ from app.models.document import DetectionRecord
 from app.services.ocr.router import OcrRouter
 from app.services.protection.redactor import (
     _iter_all_docx_paragraphs,
+    _norm_alnum,
     _target_value,
 )
 from app.services.scanner.detector import scan_page_text
@@ -58,7 +59,11 @@ def clear_verification_extraction_cache() -> None:
         _ARTIFACT_EXTRACTION_CACHE.clear()
 
 
-def _derive_ocr_flags(extraction_pages: Optional[List[dict]], has_cloud_ocr: bool) -> tuple[bool, bool]:
+def _derive_ocr_flags(
+    extraction_pages: Optional[List[dict]],
+    has_cloud_ocr: bool,
+    is_translated_artifact: bool = False,
+) -> tuple[bool, bool]:
     """
     Determine whether Tamil EasyOCR and/or TrOCR handwriting models are required
     for local verification OCR without sacrificing multilingual/handwriting coverage.
@@ -66,6 +71,9 @@ def _derive_ocr_flags(extraction_pages: Optional[List[dict]], has_cloud_ocr: boo
     if has_cloud_ocr:
         # Cloud OCR covers Tamil & handwriting; keep local RapidOCR fast
         return False, False
+    if is_translated_artifact:
+        # Translated protected PDFs are synthesized digital vector PDFs; handwriting TrOCR never applies
+        return True, False
     if not extraction_pages:
         return True, True
 
@@ -146,10 +154,6 @@ def _partial_cores(raw_value: str) -> List[str]:
     if len(digits) >= 8:
         cores.append(digits[-6:])
     return list(dict.fromkeys(cores))
-
-
-def _norm_alnum(s: str) -> str:
-    return re.sub(r"[^A-Za-z0-9]", "", s).lower()
 
 
 def _is_explicitly_rejected(raw_val: str, category: str, rejected_dets: List[DetectionRecord]) -> bool:
@@ -394,12 +398,16 @@ def _verify_pdf(
         )
 
     page_ext_map = {int(p.get("page_number", 1)): p for p in extraction_pages}
-    needs_tamil, needs_handwriting = _derive_ocr_flags(extraction_pages, has_cloud_ocr=False)
+    needs_tamil, needs_handwriting = _derive_ocr_flags(
+        extraction_pages,
+        has_cloud_ocr=False,
+        is_translated_artifact=is_translated_artifact,
+    )
     det_targets_map = {
         det.id: _residual_check_targets(det, extraction_pages, is_translated_artifact)
         for det in approved_dets
     }
-    cache_sig = f"pdf:{int(needs_tamil)}:{int(needs_handwriting)}"
+    cache_sig = f"pdf:{int(is_translated_artifact)}:{int(needs_tamil)}:{int(needs_handwriting)}"
     cached_entry = _cache_get((prot_sha, cache_sig)) if prot_sha else None
 
     try:
@@ -437,7 +445,13 @@ def _verify_pdf(
                 p_text = page.get_text("text") or ""
                 base_texts.append(p_text)
                 ext_source = page_ext_map.get(idx + 1, {}).get("source", "digital")
-                if ext_source in {"ocr", "hybrid"} or len(p_text.strip()) < 20:
+                has_raster_images = bool(page.get_images())
+                needs_page_ocr = (
+                    ext_source in {"ocr", "hybrid"}
+                    or has_raster_images
+                    or (not is_translated_artifact and not page_ext_map and len(p_text.strip()) < 20)
+                )
+                if needs_page_ocr:
                     # Render at 150 DPI for fast, readable verification OCR on main PyMuPDF thread
                     pix = page.get_pixmap(dpi=150)
                     rgb = np.array(Image.frombytes("RGB", [pix.width, pix.height], pix.samples))
@@ -1427,6 +1441,7 @@ def _verify_plain_text(
 def _apply_ocr_uncertainty_gate(
     result: IndependentVerificationResult,
     extraction_pages: Optional[List[dict]],
+    approved_dets: Optional[List[DetectionRecord]] = None,
 ) -> IndependentVerificationResult:
     if not extraction_pages:
         return result
@@ -1435,15 +1450,21 @@ def _apply_ocr_uncertainty_gate(
     if not ocr_pages:
         return result
 
+    approved_by_page: dict[int, list[DetectionRecord]] = {}
+    for d in approved_dets or []:
+        approved_by_page.setdefault(int(d.page_number or 1), []).append(d)
+
     unresolved: List[str] = []
     for p in ocr_pages:
         if p.get("ocr_reviewed", False):
             continue
-        pnum = p.get("page_number", "?")
+        pnum = int(p.get("page_number", 1) or 1)
         conf = p.get("confidence")
+        page_approved = approved_by_page.get(pnum, [])
+        has_manual_bbox = any(getattr(d, "manual_bbox_json", None) for d in page_approved)
         if conf is not None and float(conf) < 0.70:
             unresolved.append(f"Page {pnum} has low OCR confidence (<70%) without human review")
-        elif p.get("has_missing_bbox"):
+        elif p.get("has_missing_bbox") and not has_manual_bbox:
             unresolved.append(f"Page {pnum} has missing bounding boxes without human review")
         elif not str(p.get("text", "")).strip():
             unresolved.append(f"Page {pnum} has empty OCR text without human review")
@@ -1581,7 +1602,7 @@ def verify_protected_document(
 
     t_final = time.perf_counter()
     if not is_translated_artifact:
-        res = _apply_ocr_uncertainty_gate(res, extraction_pages)
+        res = _apply_ocr_uncertainty_gate(res, extraction_pages, approved_dets=approved_dets)
         res = _apply_unresolved_detections_gate(res, pending_dets)
     res.stage_timings.append(
         _stage_rec(

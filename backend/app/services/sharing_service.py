@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import threading
+import time
 import uuid
 from sqlalchemy.orm import Session
 
@@ -27,6 +28,48 @@ from app.schemas.document import (
 from app.services.document_service import get_document_verification, record_audit_event
 
 _SHARE_ACCESS_LOCK = threading.Lock()
+_RATE_LIMIT_LOCK = threading.Lock()
+_FAILED_PASSWORD_ATTEMPTS: dict[tuple[str, str], list[float]] = {}
+_SHARE_PASSWORD_MAX_ATTEMPTS = 5
+_SHARE_PASSWORD_WINDOW_SECONDS = 300
+
+
+def reset_share_rate_limits() -> None:
+    """Clear in-memory password attempt rate-limit counters (used in tests)."""
+    with _RATE_LIMIT_LOCK:
+        _FAILED_PASSWORD_ATTEMPTS.clear()
+
+
+def _check_password_rate_limit(token_hash: str, client_ip: str) -> int | None:
+    """Return Retry-After seconds if caller exceeded failed password threshold, else None."""
+    now_mono = time.monotonic()
+    cutoff = now_mono - _SHARE_PASSWORD_WINDOW_SECONDS
+    key = (token_hash, client_ip or "unknown")
+    with _RATE_LIMIT_LOCK:
+        recent = [ts for ts in _FAILED_PASSWORD_ATTEMPTS.get(key, []) if ts >= cutoff]
+        if recent:
+            _FAILED_PASSWORD_ATTEMPTS[key] = recent
+        else:
+            _FAILED_PASSWORD_ATTEMPTS.pop(key, None)
+        if len(recent) >= _SHARE_PASSWORD_MAX_ATTEMPTS:
+            retry_after = max(1, int(_SHARE_PASSWORD_WINDOW_SECONDS - (now_mono - recent[0])))
+            return retry_after
+    return None
+
+
+def _record_failed_password_attempt(token_hash: str, client_ip: str) -> None:
+    now_mono = time.monotonic()
+    cutoff = now_mono - _SHARE_PASSWORD_WINDOW_SECONDS
+    key = (token_hash, client_ip or "unknown")
+    with _RATE_LIMIT_LOCK:
+        recent = [ts for ts in _FAILED_PASSWORD_ATTEMPTS.get(key, []) if ts >= cutoff]
+        recent.append(now_mono)
+        _FAILED_PASSWORD_ATTEMPTS[key] = recent
+
+
+def _clear_failed_password_attempts(token_hash: str, client_ip: str) -> None:
+    with _RATE_LIMIT_LOCK:
+        _FAILED_PASSWORD_ATTEMPTS.pop((token_hash, client_ip or "unknown"), None)
 
 _MIME_MAP = {
     "pdf": "application/pdf",
@@ -44,10 +87,16 @@ _MIME_MAP = {
 class ShareAccessError(Exception):
     """Domain exception carrying an exact HTTP status code for share validation failures."""
 
-    def __init__(self, status_code: int, detail: str) -> None:
+    def __init__(
+        self,
+        status_code: int,
+        detail: str,
+        headers: dict[str, str] | None = None,
+    ) -> None:
         super().__init__(detail)
         self.status_code = status_code
         self.detail = detail
+        self.headers = headers or {}
 
 
 def _as_utc(dt: datetime) -> datetime:
@@ -324,6 +373,7 @@ def access_shared_document_service(
     settings: Settings,
     raw_token: str,
     password: str | None = None,
+    client_ip: str = "unknown",
 ) -> tuple[Path, str, str]:
     cleaned = (raw_token or "").strip()
     if not cleaned:
@@ -375,7 +425,26 @@ def access_shared_document_service(
             raise ShareAccessError(403, "This share link has reached its maximum access limit.")
 
         if share.password_protected:
+            retry_after = _check_password_rate_limit(token_hash, client_ip)
+            if retry_after is not None:
+                record_audit_event(
+                    db,
+                    action="SHARE_RATE_LIMITED",
+                    severity="warning",
+                    detail=(
+                        f"Rate-limited repeated failed password attempts on share link "
+                        f"({share.token_prefix}...)."
+                    ),
+                    document_id=share.document_id,
+                    document_name=doc_name,
+                )
+                raise ShareAccessError(
+                    429,
+                    f"Too many failed password attempts. Try again in {retry_after} seconds.",
+                    headers={"Retry-After": str(retry_after)},
+                )
             if not password or not share.password_hash or not verify_share_password(password, share.password_hash):
+                _record_failed_password_attempt(token_hash, client_ip)
                 record_audit_event(
                     db,
                     action="SHARE_ACCESS_DENIED",
@@ -385,6 +454,7 @@ def access_shared_document_service(
                     document_name=doc_name,
                 )
                 raise ShareAccessError(401, "Invalid or missing password for this secure share link.")
+            _clear_failed_password_attempts(token_hash, client_ip)
 
         # Enforce live independent verification + integrity check before consuming access
         try:

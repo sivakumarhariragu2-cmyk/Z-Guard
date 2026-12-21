@@ -44,6 +44,7 @@ from app.services.ocr.visual_lines import remap_corrected_ocr_lines
 from app.services.protection.masking import build_protected_pages
 from app.services.protection.redactor import (
     RedactionError,
+    _norm_alnum,
     redact_document_universal,
     render_translated_protected_pdf,
 )
@@ -522,7 +523,28 @@ def update_extracted_page_service(
     return _extraction_record_to_out(ext_record)
 
 
-def _detection_to_out(det: DetectionRecord) -> DetectionOut:
+def _parse_detection_manual_bbox(det: DetectionRecord) -> list[float] | None:
+    raw = getattr(det, "manual_bbox_json", None)
+    if not raw:
+        return None
+    try:
+        vals = json.loads(raw)
+        if isinstance(vals, list) and len(vals) == 4:
+            nums = [float(v) for v in vals]
+            if nums[2] > nums[0] and nums[3] > nums[1] and nums[0] >= 0 and nums[1] >= 0:
+                return nums
+    except Exception:
+        return None
+    return None
+
+
+def _detection_to_out(
+    det: DetectionRecord, ext_pages: list[dict] | None = None
+) -> DetectionOut:
+    manual_bbox = _parse_detection_manual_bbox(det)
+    visual_bbox = manual_bbox
+    if visual_bbox is None and ext_pages:
+        visual_bbox = _lookup_ocr_bbox(ext_pages, det.page_number, det.raw_value or "")
     return DetectionOut(
         id=det.id,
         document_id=det.document_id,
@@ -540,7 +562,22 @@ def _detection_to_out(det: DetectionRecord) -> DetectionOut:
         status=det.status,
         edited_replacement=det.edited_replacement,
         rejection_reason=det.rejection_reason,
+        manual_bbox=manual_bbox,
+        visual_bbox=visual_bbox,
+        has_visual_bbox=visual_bbox is not None,
     )
+
+
+def _load_ext_pages(db: Session, document_id: str) -> list[dict]:
+    ext_record = (
+        db.query(ExtractionRecord).filter(ExtractionRecord.document_id == document_id).first()
+    )
+    if not ext_record:
+        return []
+    try:
+        return json.loads(ext_record.payload_json).get("pages", [])
+    except Exception:
+        return []
 
 
 def get_document_scan(db: Session, document_id: str) -> ScanResponse | None:
@@ -553,7 +590,8 @@ def get_document_scan(db: Session, document_id: str) -> ScanResponse | None:
         .order_by(DetectionRecord.page_number.asc(), DetectionRecord.start_offset.asc())
         .all()
     )
-    out = [_detection_to_out(d) for d in detections]
+    ext_pages = _load_ext_pages(db, document_id)
+    out = [_detection_to_out(d, ext_pages) for d in detections]
     return ScanResponse(
         document_id=document_id,
         total_detections=len(out),
@@ -633,7 +671,8 @@ def run_document_scan(
     record.stage = "scanned"
     db.commit()
 
-    out = [_detection_to_out(d) for d in created]
+    ext_pages = ext_data.get("pages", [])
+    out = [_detection_to_out(d, ext_pages) for d in created]
     needs_review_count = sum(1 for d in out if d.needs_review)
 
     # Note: Never log raw sensitive values in audit logs
@@ -665,6 +704,7 @@ def review_detection(
     edited_replacement: str | None = None,
     rejection_reason: str | None = None,
     needs_review: bool | None = None,
+    manual_bbox: list[float] | None = None,
 ) -> DetectionOut:
     if status_value not in {"pending", "approved", "rejected", "edited"}:
         raise ValueError("Invalid review status.")
@@ -676,6 +716,14 @@ def review_detection(
     )
     if not det:
         raise FileNotFoundError("Detection not found.")
+
+    if manual_bbox is not None:
+        if len(manual_bbox) != 4:
+            raise ValueError("manual_bbox must contain exactly 4 coordinates [x0, y0, x1, y1].")
+        coords = [float(v) for v in manual_bbox]
+        if coords[0] < 0 or coords[1] < 0 or coords[2] <= coords[0] or coords[3] <= coords[1]:
+            raise ValueError("manual_bbox coordinates must satisfy 0 <= x0 < x1 and 0 <= y0 < y1.")
+        det.manual_bbox_json = json.dumps(coords)
 
     det.status = status_value
     if edited_replacement is not None:
@@ -722,7 +770,7 @@ def review_detection(
         document_id=document_id,
         document_name=record.original_filename if record else None,
     )
-    return _detection_to_out(det)
+    return _detection_to_out(det, _load_ext_pages(db, document_id))
 
 
 _translation_provider = LocalProtectedTranslationProvider()
@@ -1114,13 +1162,20 @@ def _lookup_ocr_bbox(ext_pages: list[dict], page_number: int, target_val: str) -
     if not target_val or not ext_pages:
         return None
     needle = target_val.strip().lower()
+    needle_norm = _norm_alnum(target_val)
     for page in ext_pages:
         if int(page.get("page_number", 1)) != page_number:
             continue
         for line in page.get("ocr_lines", []) or []:
-            ltext = str(line.get("text", "") or "").lower()
+            raw_ltext = str(line.get("text", "") or "")
+            ltext = raw_ltext.lower()
             bbox = line.get("bbox")
-            if ltext and needle in ltext and isinstance(bbox, list) and len(bbox) >= 4:
+            if not raw_ltext or not isinstance(bbox, list) or len(bbox) < 4:
+                continue
+            matched = needle in ltext or (
+                needle_norm and len(needle_norm) >= 3 and needle_norm in _norm_alnum(raw_ltext)
+            )
+            if matched:
                 if all(isinstance(v, (int, float)) for v in bbox[:4]):
                     return [float(v) for v in bbox[:4]]
                 if all(isinstance(p, (list, tuple)) and len(p) >= 2 for p in bbox):
@@ -1128,6 +1183,35 @@ def _lookup_ocr_bbox(ext_pages: list[dict], page_number: int, target_val: str) -
                     ys = [float(p[1]) for p in bbox]
                     return [min(xs), min(ys), max(xs), max(ys)]
     return None
+
+
+def get_document_page_preview(db: Session, document_id: str, page_number: int) -> bytes:
+    """Render a workspace PNG preview of the source page/image for manual redaction box selection."""
+    import io
+    from PIL import Image, ImageOps
+    import pymupdf
+
+    record = db.query(DocumentRecord).filter(DocumentRecord.id == document_id).first()
+    if not record:
+        raise FileNotFoundError("Document not found.")
+    source = Path(record.storage_path)
+    if not source.exists():
+        raise FileNotFoundError("Source document file is missing.")
+    ext = record.extension.lower().lstrip(".")
+    if ext in {"png", "jpg", "jpeg"}:
+        with Image.open(source) as img:
+            oriented = ImageOps.exif_transpose(img).convert("RGB")
+            buf = io.BytesIO()
+            oriented.save(buf, format="PNG")
+            return buf.getvalue()
+    if ext == "pdf":
+        with pymupdf.open(str(source)) as pdf:
+            idx = max(0, min(page_number - 1, pdf.page_count - 1))
+            if pdf.page_count == 0:
+                raise ValueError("PDF contains no pages.")
+            pix = pdf.load_page(idx).get_pixmap(dpi=150)
+            return pix.tobytes("png")
+    raise ValueError(f"Visual preview is not applicable for '.{ext}' files.")
 
 
 def _resolve_and_serialize_residual_issues(
@@ -1141,6 +1225,7 @@ def _resolve_and_serialize_residual_issues(
     """
     Map every verification residual finding to an existing or newly created DetectionRecord
     without ever storing unmasked sensitive secrets in the serialized residual issue JSON.
+    Never creates duplicate pending detections for already-reviewed (approved/edited/rejected) findings.
     """
     serialized: list[dict] = []
     for issue in raw_issues:
@@ -1148,13 +1233,19 @@ def _resolve_and_serialize_residual_issues(
         matched_det: DetectionRecord | None = None
         if det_id:
             matched_det = next((d for d in detections if d.id == det_id), None)
-        if not det_id and issue.raw_value:
+        if matched_det is None and issue.raw_value:
             raw_clean = issue.raw_value.strip()
+            raw_norm = _norm_alnum(raw_clean)
             for d in detections:
-                if (
-                    d.page_number == issue.page_number
-                    and d.category == issue.category
-                    and (d.raw_value or "").strip() == raw_clean
+                d_raw = (d.raw_value or "").strip()
+                if d.page_number != issue.page_number or d.category != issue.category:
+                    continue
+                d_norm = _norm_alnum(d_raw)
+                if d_raw == raw_clean or (
+                    raw_norm
+                    and d_norm
+                    and len(raw_norm) >= 4
+                    and (raw_norm == d_norm or raw_norm in d_norm or d_norm in raw_norm)
                 ):
                     det_id = d.id
                     matched_det = d
@@ -1162,7 +1253,9 @@ def _resolve_and_serialize_residual_issues(
         # Never recreate or re-flag a detection already explicitly marked rejected
         if matched_det is not None and matched_det.status == "rejected":
             continue
-        if not det_id and issue.raw_value:
+        if not det_id and issue.raw_value and (
+            matched_det is None or matched_det.status not in {"approved", "edited"}
+        ):
             # Create a real pending DetectionRecord so operator can Approve/Reject/Edit from Verification
             page_text = ""
             for p in ext_pages:

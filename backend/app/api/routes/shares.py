@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, status
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
@@ -70,19 +70,27 @@ def get_public_share_info(
 @router.post("/access/{token}")
 def download_shared_document(
     token: str,
+    request: Request,
     body: ShareAccessRequest | None = Body(default=None),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ):
+    forwarded_for = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+    client_ip = forwarded_for or (request.client.host if request.client else "unknown")
     try:
         path, filename, media_type = access_shared_document_service(
             db,
             settings,
             token,
             password=body.password if body else None,
+            client_ip=client_ip,
         )
     except ShareAccessError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail=exc.detail,
+            headers=exc.headers or None,
+        ) from exc
 
     return FileResponse(
         path=str(path),

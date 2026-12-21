@@ -20,6 +20,7 @@ def _ensure_sqlite_columns() -> None:
     """Apply idempotent additive column migrations for existing local SQLite databases."""
     migrations = [
         ("detections", "rejection_reason", "VARCHAR(500)"),
+        ("detections", "manual_bbox_json", "TEXT"),
         ("verifications", "residual_issues_json", "TEXT"),
         ("verifications", "stage_timings_json", "TEXT"),
         ("translated_artifacts", "residual_issues_json", "TEXT"),

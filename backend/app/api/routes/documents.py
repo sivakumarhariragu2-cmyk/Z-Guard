@@ -30,6 +30,7 @@ from app.services.document_service import (
     clear_all_documents,
     delete_document_by_id,
     get_document_extraction,
+    get_document_page_preview,
     get_document_scan,
     get_document_verification,
     get_redacted_file_for_download,
@@ -258,6 +259,7 @@ def review_detection_route(
             edited_replacement=body.edited_replacement,
             rejection_reason=body.rejection_reason,
             needs_review=body.needs_review,
+            manual_bbox=body.manual_bbox,
         )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
@@ -354,6 +356,25 @@ def download_redacted_route(
     except PermissionError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
     return FileResponse(path=path, filename=filename, media_type=media_type)
+
+
+@router.get("/documents/{document_id}/pages/{page_number}/preview")
+def get_document_page_preview_route(
+    document_id: str,
+    page_number: int = 1,
+    db: Session = Depends(get_db),
+) -> Response:
+    try:
+        png_bytes = get_document_page_preview(db, document_id, page_number)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return Response(
+        content=png_bytes,
+        media_type="image/png",
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @router.post("/documents/{document_id}/verify", response_model=VerificationOut)

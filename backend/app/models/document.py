@@ -70,6 +70,7 @@ class DetectionRecord(Base):
     status: Mapped[str] = mapped_column(String(32), default="pending", nullable=False)
     edited_replacement: Mapped[str | None] = mapped_column(String(255), nullable=True)
     rejection_reason: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    manual_bbox_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False
     )

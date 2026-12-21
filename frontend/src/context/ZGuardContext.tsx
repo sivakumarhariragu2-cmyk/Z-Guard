@@ -80,7 +80,13 @@ interface ZGuardContextValue {
     detectionId: string,
     status: DetectionReviewStatus,
     editedReplacement?: string,
-    rejectionReason?: string
+    rejectionReason?: string,
+    manualBbox?: number[] | null
+  ) => Promise<void>;
+  saveManualDetectionRegion: (
+    docId: string,
+    detectionId: string,
+    manualBbox: number[]
   ) => Promise<void>;
   highlightedDetectionId: string | null;
   highlightedPageNumber: number | null;
@@ -315,6 +321,9 @@ export const ZGuardProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                     pageNumber: det.page_number,
                     detectionMethod: det.detection_method,
                     needsReview: det.needs_review,
+                    manualBbox: det.manual_bbox ?? null,
+                    visualBbox: det.visual_bbox ?? null,
+                    hasVisualBbox: Boolean(det.has_visual_bbox),
                   }))
                 : doc.detections,
               verificationReport: verRes ?? doc.verificationReport,
@@ -684,6 +693,9 @@ export const ZGuardProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           pageNumber: det.page_number,
           detectionMethod: det.detection_method,
           needsReview: det.needs_review,
+          manualBbox: det.manual_bbox ?? null,
+          visualBbox: det.visual_bbox ?? null,
+          hasVisualBbox: Boolean(det.has_visual_bbox),
         }));
 
         setDocuments((prev) =>
@@ -1119,7 +1131,8 @@ export const ZGuardProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       detectionId: string,
       status: DetectionReviewStatus,
       editedReplacement?: string,
-      rejectionReason?: string
+      rejectionReason?: string,
+      manualBbox?: number[] | null
     ) => {
       const targetDoc = documents.find((d) => d.id === docId);
       const nextDetections = targetDoc
@@ -1134,6 +1147,13 @@ export const ZGuardProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                     status === 'rejected'
                       ? (rejectionReason?.trim() || det.rejectionReason)
                       : undefined,
+                  ...(manualBbox
+                    ? {
+                        manualBbox,
+                        visualBbox: manualBbox,
+                        hasVisualBbox: true,
+                      }
+                    : {}),
                 }
               : det
           )
@@ -1159,6 +1179,13 @@ export const ZGuardProvider: React.FC<{ children: React.ReactNode }> = ({ childr
                       status === 'rejected'
                         ? (rejectionReason?.trim() || det.rejectionReason)
                         : undefined,
+                    ...(manualBbox
+                      ? {
+                          manualBbox,
+                          visualBbox: manualBbox,
+                          hasVisualBbox: true,
+                        }
+                      : {}),
                   }
                 : det
             ),
@@ -1175,7 +1202,8 @@ export const ZGuardProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             status,
             editedReplacement,
             false,
-            rejectionReason
+            rejectionReason,
+            manualBbox
           );
           const hasApprovedAfter = nextDetections.some(
             (d) => d.status === 'approved' || d.status === 'edited'
@@ -1184,9 +1212,7 @@ export const ZGuardProvider: React.FC<{ children: React.ReactNode }> = ({ childr
             targetDoc &&
             status !== 'pending' &&
             remainingPending === 0 &&
-            (targetDoc.redaction ||
-              targetDoc.translatedRedaction ||
-              (activeSection === 'protection' && hasApprovedAfter))
+            (targetDoc.redaction || targetDoc.translatedRedaction || hasApprovedAfter)
           ) {
             await regenerateAndVerifyProtection(docId, hasApprovedAfter, true);
           } else {
@@ -1203,11 +1229,17 @@ export const ZGuardProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     [
       backendState,
       documents,
-      activeSection,
       settings.apiBaseUrl,
       regenerateAndVerifyProtection,
       refreshWorkspaceData,
     ]
+  );
+
+  const saveManualDetectionRegion = useCallback(
+    async (docId: string, detectionId: string, manualBbox: number[]) => {
+      await updateDetectionStatus(docId, detectionId, 'approved', undefined, undefined, manualBbox);
+    },
+    [updateDetectionStatus]
   );
 
   useEffect(() => {
@@ -1318,6 +1350,7 @@ export const ZGuardProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     deleteDocument,
     clearWorkspace,
     updateDetectionStatus,
+    saveManualDetectionRegion,
     highlightedDetectionId,
     highlightedPageNumber,
     setHighlightedDetectionId,

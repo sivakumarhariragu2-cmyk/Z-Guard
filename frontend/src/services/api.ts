@@ -36,6 +36,9 @@ export interface ApiDetectionOut {
   status: DetectionReviewStatus;
   edited_replacement?: string | null;
   rejection_reason?: string | null;
+  manual_bbox?: number[] | null;
+  visual_bbox?: number[] | null;
+  has_visual_bbox?: boolean;
 }
 
 export interface ApiScanResponse {
@@ -175,7 +178,8 @@ export function createZGuardApi(baseUrl: string) {
       status: DetectionReviewStatus,
       editedReplacement?: string,
       needsReview?: boolean,
-      rejectionReason?: string
+      rejectionReason?: string,
+      manualBbox?: number[] | null
     ) =>
       request<ApiDetectionOut>(
         `/api/v1/documents/${encodeURIComponent(documentId)}/detections/${encodeURIComponent(detectionId)}`,
@@ -186,9 +190,12 @@ export function createZGuardApi(baseUrl: string) {
             edited_replacement: editedReplacement ?? null,
             needs_review: needsReview ?? null,
             rejection_reason: rejectionReason ?? null,
+            ...(manualBbox ? { manual_bbox: manualBbox } : {}),
           }),
         }
       ),
+    getPagePreviewUrl: (documentId: string, pageNumber = 1) =>
+      `${normalizedBase}/api/v1/documents/${encodeURIComponent(documentId)}/pages/${pageNumber}/preview`,
     translateDocument: (
       documentId: string,
       targetLanguage: string,
@@ -268,7 +275,7 @@ export function createZGuardApi(baseUrl: string) {
     downloadSharedDocument: async (
       token: string,
       password?: string
-    ): Promise<{ blob: Blob; filename: string }> => {
+    ): Promise<{ blob: Blob; filename: string; mimeType: string }> => {
       const response = await fetch(
         `${normalizedBase}/api/v1/shares/access/${encodeURIComponent(token)}`,
         {
@@ -291,7 +298,8 @@ export function createZGuardApi(baseUrl: string) {
       const match = /filename="?([^";]+)"?/i.exec(disposition);
       const filename = match?.[1] ?? 'protected-document';
       const blob = await response.blob();
-      return { blob, filename };
+      const mimeType = response.headers.get('content-type') || blob.type || '';
+      return { blob, filename, mimeType };
     },
   };
 }

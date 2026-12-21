@@ -68,7 +68,43 @@ def _mask_token(det: DetectionRecord) -> str:
 
 
 def _norm_alnum(s: str) -> str:
-    return re.sub(r"[^A-Za-z0-9]", "", s).lower()
+    """Normalize text for OCR/Unicode matching while preserving Tamil and Latin letters/digits."""
+    normalized = unicodedata.normalize("NFKC", s or "")
+    return re.sub(r"[^\w\u0B80-\u0BFF]", "", normalized, flags=re.UNICODE).replace("_", "").lower()
+
+
+def _parse_manual_bbox(det: DetectionRecord) -> Optional[List[float]]:
+    raw = getattr(det, "manual_bbox_json", None)
+    if not raw:
+        return None
+    try:
+        import json
+
+        coords = json.loads(raw)
+        if isinstance(coords, list) and len(coords) == 4:
+            vals = [float(v) for v in coords]
+            if vals[2] > vals[0] and vals[3] > vals[1] and vals[0] >= 0 and vals[1] >= 0:
+                return vals
+    except Exception:
+        return None
+    return None
+
+
+def _scale_manual_bbox(coords: List[float], width: float, height: float) -> tuple[float, float, float, float]:
+    x0, y0, x1, y1 = coords
+    if max(coords) <= 1.0001:
+        return (
+            max(0.0, x0 * width),
+            max(0.0, y0 * height),
+            min(width, x1 * width),
+            min(height, y1 * height),
+        )
+    return (
+        max(0.0, x0),
+        max(0.0, y0),
+        min(width, x1),
+        min(height, y1),
+    )
 
 
 def _char_visual_width(ch: str) -> float:
@@ -174,6 +210,16 @@ def _redact_pdf(
 
             for det in page_dets:
                 det_regions = 0
+                manual_coords = _parse_manual_bbox(det)
+                if manual_coords is not None:
+                    mx0, my0, mx1, my1 = _scale_manual_bbox(
+                        manual_coords, float(page.rect.width), float(page.rect.height)
+                    )
+                    page.add_redact_annot(pymupdf.Rect(mx0, my0, mx1, my1), fill=(0, 0, 0))
+                    total_regions += 1
+                    det_regions += 1
+                    page_had_redactions = True
+
                 for target in _candidate_targets(det):
                     # 1. Try digital PDF text search first
                     quads = page.search_for(target, quads=True)
@@ -208,7 +254,7 @@ def _redact_pdf(
                         break
 
                 if det_regions == 0:
-                    unmatched_dets.append(f"{det.label} (Page {page_num})")
+                    unmatched_dets.append(f"{det.label} (Page {page_num}) [{det.id}]")
 
             if page_had_redactions:
                 page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_PIXELS)
@@ -702,8 +748,21 @@ def _redact_image(
 
     regions_drawn = 0
     unmatched_image: List[str] = []
+    img_h, img_w = float(rgb.shape[0]), float(rgb.shape[1])
     for det in approved_dets:
         det_drawn = 0
+        manual_coords = _parse_manual_bbox(det)
+        if manual_coords is not None:
+            mx0, my0, mx1, my1 = _scale_manual_bbox(manual_coords, img_w, img_h)
+            x0 = max(0, int(round(mx0)) - 2)
+            y0 = max(0, int(round(my0)) - 2)
+            x1 = min(rgb.shape[1], int(round(mx1)) + 2)
+            y1 = min(rgb.shape[0], int(round(my1)) + 2)
+            if x1 > x0 and y1 > y0:
+                cv2.rectangle(rgb, (x0, y0), (x1, y1), (0, 0, 0), thickness=-1)
+                regions_drawn += 1
+                det_drawn += 1
+
         for target in _candidate_targets(det):
             target_norm = _norm_alnum(target)
             for line in ocr_lines:
@@ -725,7 +784,7 @@ def _redact_image(
                 break
 
         if det_drawn == 0:
-            unmatched_image.append(det.label)
+            unmatched_image.append(f"{det.label} [{det.id}]")
 
     if unmatched_image or regions_drawn == 0:
         raise RedactionError(

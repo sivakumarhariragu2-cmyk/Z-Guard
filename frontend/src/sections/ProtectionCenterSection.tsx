@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
+  Crop,
   Download,
   Edit3,
   Languages,
@@ -13,9 +14,12 @@ import {
   X,
 } from 'lucide-react';
 import { useZGuard } from '../context/ZGuardContext';
+import { createZGuardApi } from '../services/api';
 import { GlassCard } from '../components/ui/GlassCard';
+import { ManualRegionModal } from '../components/ui/ManualRegionModal';
 import { StatusBadge } from '../components/ui/StatusBadge';
 import { EmptyState } from '../components/ui/EmptyState';
+import type { DetectionItem } from '../types/zguard';
 
 export const ProtectionCenterSection: React.FC = () => {
   const {
@@ -27,6 +31,8 @@ export const ProtectionCenterSection: React.FC = () => {
     highlightedPageNumber,
     setHighlightedDetectionId,
     updateDetectionStatus,
+    saveManualDetectionRegion,
+    updateExtractedPageText,
     regenerateAndVerifyProtection,
     runTranslation,
     runSummarization,
@@ -42,6 +48,8 @@ export const ProtectionCenterSection: React.FC = () => {
   const [editValue, setEditValue] = useState('');
   const [rejectingId, setRejectingId] = useState<string | null>(null);
   const [rejectReason, setRejectReason] = useState('');
+  const [regionModalDet, setRegionModalDet] = useState<DetectionItem | null>(null);
+  const [confirmingOcr, setConfirmingOcr] = useState(false);
   const itemRefs = useRef<Record<string, HTMLDivElement | null>>({});
 
   useEffect(() => {
@@ -74,6 +82,35 @@ export const ProtectionCenterSection: React.FC = () => {
     (activeDocument.translatedVerificationReport?.residual_issues?.length ?? 0);
   const showReviewRequiredBanner =
     pendingCount > 0 || Boolean(highlightedDetectionId) || residualIssuesCount > 0;
+  const supportsVisualRegion = ['png', 'jpg', 'jpeg', 'pdf'].includes(
+    activeDocument.extension.toLowerCase()
+  );
+  const isOcrBased = (activeDocument.extraction?.pages ?? []).some(
+    (p) => p.source === 'ocr' || p.source === 'hybrid'
+  );
+  const missingRegionMatch = /\[(det-[a-z0-9]+)\]/i.exec(activeDocument.protectionError ?? '');
+  const missingRegionDet = missingRegionMatch
+    ? activeDocument.detections.find((d) => d.id === missingRegionMatch[1]) ?? null
+    : null;
+  const previewApi = createZGuardApi(settings.apiBaseUrl);
+
+  const handleConfirmOcrPages = async () => {
+    const pagesToConfirm = (activeDocument.extraction?.pages ?? []).filter(
+      (p) => (p.source === 'ocr' || p.source === 'hybrid') && !p.ocr_reviewed
+    );
+    if (pagesToConfirm.length === 0) return;
+    setConfirmingOcr(true);
+    try {
+      for (const p of pagesToConfirm) {
+        await updateExtractedPageText(activeDocument.id, p.page_number, undefined, true);
+      }
+      if (pendingCount === 0 && approvedCount > 0) {
+        await regenerateAndVerifyProtection(activeDocument.id);
+      }
+    } finally {
+      setConfirmingOcr(false);
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -95,13 +132,22 @@ export const ProtectionCenterSection: React.FC = () => {
         </div>
 
         {activeDocument.extraction?.needs_review && (
-          <div className="mt-3 flex items-start gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 p-3 text-xs text-amber-200">
-            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
-            <span>
-              Uncertain or low-confidence OCR extraction has not been confirmed yet. Review or
-              correct the OCR text in Privacy Scanner before final verification — unresolved
-              low-confidence (&lt;70%) OCR cannot pass verification.
-            </span>
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 p-3 text-xs text-amber-200">
+            <div className="flex items-start gap-2">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+              <span>
+                Uncertain or low-confidence OCR extraction has not been confirmed yet. Review or
+                correct the OCR text before final verification.
+              </span>
+            </div>
+            <button
+              type="button"
+              disabled={confirmingOcr || backendState !== 'connected'}
+              onClick={() => void handleConfirmOcrPages()}
+              className="rounded-lg border border-amber-400/40 bg-amber-500/20 px-3 py-1.5 text-xs font-semibold text-amber-100 hover:bg-amber-500/30 disabled:opacity-50"
+            >
+              {confirmingOcr ? 'Confirming...' : 'Confirm OCR Text Reviewed'}
+            </button>
           </div>
         )}
 
@@ -117,8 +163,18 @@ export const ProtectionCenterSection: React.FC = () => {
         )}
 
         {activeDocument.protectionError && (
-          <div className="mt-3 rounded-lg border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-200">
-            {activeDocument.protectionError}
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-200">
+            <span>{activeDocument.protectionError}</span>
+            {missingRegionDet && supportsVisualRegion && (
+              <button
+                type="button"
+                onClick={() => setRegionModalDet(missingRegionDet)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-400/40 bg-cyan-500/20 px-3 py-1 text-xs font-semibold text-cyan-100 hover:bg-cyan-500/30"
+              >
+                <Crop className="h-3.5 w-3.5" />
+                Select Missing Region
+              </button>
+            )}
           </div>
         )}
       </GlassCard>
@@ -236,6 +292,15 @@ export const ProtectionCenterSection: React.FC = () => {
                             {isHighlighted && (
                               <StatusBadge label="Selected from Verification" tone="cyan" />
                             )}
+                            {supportsVisualRegion &&
+                              isOcrBased &&
+                              det.status !== 'rejected' &&
+                              !det.hasVisualBbox && (
+                                <StatusBadge label="Manual Region Needed" tone="amber" />
+                              )}
+                            {det.manualBbox && (
+                              <StatusBadge label="Manual Region Set" tone="cyan" />
+                            )}
                             <span className="text-[11px] text-slate-400">
                               {det.pageNumber ? `Page ${det.pageNumber} • ${det.location}` : det.location}
                             </span>
@@ -334,6 +399,17 @@ export const ProtectionCenterSection: React.FC = () => {
                               <Check className="h-3.5 w-3.5" />
                               <span>Approve</span>
                             </button>
+                            {supportsVisualRegion && (
+                              <button
+                                type="button"
+                                onClick={() => setRegionModalDet(det)}
+                                className="inline-flex items-center gap-1 rounded-lg border border-violet-500/30 bg-violet-500/10 px-2 py-1.5 text-violet-200 hover:bg-violet-500/20"
+                                aria-label="Select manual redaction region"
+                              >
+                                <Crop className="h-3.5 w-3.5" />
+                                <span>Select Region</span>
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={() => {
@@ -680,6 +756,27 @@ export const ProtectionCenterSection: React.FC = () => {
           </GlassCard>
         </div>
       </div>
+      {regionModalDet && (
+        <ManualRegionModal
+          detection={regionModalDet}
+          previewUrl={
+            ['png', 'jpg', 'jpeg'].includes(activeDocument.extension.toLowerCase()) &&
+            activeDocument.objectUrl
+              ? activeDocument.objectUrl
+              : previewApi.getPagePreviewUrl(
+                  activeDocument.id,
+                  regionModalDet.pageNumber || 1
+                )
+          }
+          onSave={async (coords) => {
+            await saveManualDetectionRegion(activeDocument.id, regionModalDet.id, coords);
+            if (highlightedDetectionId === regionModalDet.id) {
+              setHighlightedDetectionId(null);
+            }
+          }}
+          onClose={() => setRegionModalDet(null)}
+        />
+      )}
     </div>
   );
 };

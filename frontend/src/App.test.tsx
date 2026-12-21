@@ -614,4 +614,287 @@ describe('Z-Guard Enterprise Application', () => {
 
     window.history.pushState({}, '', '/');
   });
+
+  it('supports manual visual region selection when bounding box is missing and password-protected image preview', async () => {
+    let patchedManualBbox: number[] | null = null;
+    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = (init?.method || 'GET').toUpperCase();
+
+      if (url.endsWith('/api/v1/health')) {
+        return new Response(
+          JSON.stringify({
+            status: 'ok',
+            version: '0.1.0',
+            database: 'connected',
+            storage: 'ready',
+            engines: {
+              pymupdf: true,
+              python_docx: true,
+              pillow: true,
+              rapidocr: true,
+              easyocr_tamil: false,
+              trocr_handwritten: false,
+              tesseract: false,
+              paddleocr: false,
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith('/api/v1/documents')) {
+        return new Response(
+          JSON.stringify([
+            {
+              id: 'doc-img-1',
+              name: 'card.png',
+              extension: 'png',
+              mime_type: 'image/png',
+              size: 1024,
+              sha256: 'hash-img-1',
+              stage: 'scanned',
+              uploaded_at: new Date().toISOString(),
+            },
+          ]),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith('/api/v1/audit') || url.endsWith('/api/v1/shares')) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url.endsWith('/api/v1/reports/workspace')) {
+        return new Response(
+          JSON.stringify({
+            generated_at: new Date().toISOString(),
+            summary: {
+              total_documents: 1,
+              documents_processed: 1,
+              documents_awaiting_review: 1,
+              total_detections: 1,
+              redacted_documents: 0,
+              verified_documents: 0,
+              failed_verifications: 0,
+              duplicate_detections: 0,
+            },
+            documents: [],
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith('/api/v1/documents/doc-img-1/extraction')) {
+        return new Response(
+          JSON.stringify({
+            id: 'ext-img-1',
+            document_id: 'doc-img-1',
+            method: 'sarvam_document_ai',
+            total_pages: 1,
+            needs_review: false,
+            scripts_detected: ['Latin'],
+            full_text: 'Name: Kathirvel',
+            warnings: [],
+            pages: [
+              {
+                page_number: 1,
+                text: 'Name: Kathirvel',
+                source: 'ocr',
+                confidence: 0.92,
+                scripts: ['Latin'],
+                needs_review: false,
+                ocr_reviewed: true,
+                warnings: [],
+              },
+            ],
+            extracted_at: new Date().toISOString(),
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith('/api/v1/documents/doc-img-1/scan')) {
+        return new Response(
+          JSON.stringify({
+            document_id: 'doc-img-1',
+            total_detections: 1,
+            needs_review_count: 1,
+            detections: [
+              {
+                id: 'det-img-name',
+                document_id: 'doc-img-1',
+                category: 'person_name',
+                label: 'Person Name',
+                value_preview: 'Ka******',
+                page_number: 1,
+                start_offset: 6,
+                end_offset: 15,
+                location: 'Page 1, chars 6-15',
+                confidence: 0.74,
+                risk_level: 'low',
+                detection_method: 'contextual_heuristic',
+                needs_review: true,
+                status: 'pending',
+                manual_bbox: patchedManualBbox,
+                visual_bbox: patchedManualBbox,
+                has_visual_bbox: Boolean(patchedManualBbox),
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (
+        method === 'PATCH' &&
+        url.endsWith('/api/v1/documents/doc-img-1/detections/det-img-name')
+      ) {
+        const body = JSON.parse((init?.body as string) || '{}');
+        patchedManualBbox = body.manual_bbox ?? patchedManualBbox;
+        return new Response(
+          JSON.stringify({
+            id: 'det-img-name',
+            document_id: 'doc-img-1',
+            category: 'person_name',
+            label: 'Person Name',
+            value_preview: 'Ka******',
+            page_number: 1,
+            start_offset: 6,
+            end_offset: 15,
+            location: 'Page 1, chars 6-15',
+            confidence: 0.74,
+            risk_level: 'low',
+            detection_method: 'contextual_heuristic',
+            needs_review: false,
+            status: body.status,
+            manual_bbox: patchedManualBbox,
+            visual_bbox: patchedManualBbox,
+            has_visual_bbox: Boolean(patchedManualBbox),
+          }),
+          { status: 200 }
+        );
+      }
+      if (method === 'POST' && url.includes('/api/v1/documents/doc-img-1/redact')) {
+        return new Response(
+          JSON.stringify({
+            id: 'red-img-1',
+            document_id: 'doc-img-1',
+            output_filename: 'redacted_doc-img-1.png',
+            redacted_regions_count: 1,
+            pages_redacted: [1],
+            metadata_stripped: true,
+            verified: false,
+            verification_status: 'Verification Pending',
+            created_at: new Date().toISOString(),
+          }),
+          { status: 200 }
+        );
+      }
+      if (method === 'POST' && url.includes('/api/v1/documents/doc-img-1/verify')) {
+        return new Response(
+          JSON.stringify({
+            id: 'ver-img-1',
+            document_id: 'doc-img-1',
+            status: 'Verified',
+            original_sha256: 'hash-img-1',
+            protected_sha256: 'hash-prot-img-1',
+            checks: [],
+            failure_reasons: [],
+            residual_issues: [],
+            download_allowed: true,
+            verified_at: new Date().toISOString(),
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith('/api/v1/shares/access/img_share_tok') && method === 'GET') {
+        return new Response(
+          JSON.stringify({
+            artifact_variant: 'original',
+            artifact_format: 'png',
+            document_name: 'card.png',
+            status: 'Active',
+            password_protected: true,
+            expires_at: new Date(Date.now() + 3600_000).toISOString(),
+            max_accesses: 2,
+            access_count: 0,
+            remaining_accesses: 2,
+            verified_protected: true,
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith('/api/v1/shares/access/img_share_tok') && method === 'POST') {
+        const body = JSON.parse((init?.body as string) || '{}');
+        if (body.password !== 'ImgSecret!1') {
+          return new Response(
+            JSON.stringify({ detail: 'Invalid or missing password for this secure share link.' }),
+            { status: 401 }
+          );
+        }
+        return new Response(new Blob([new Uint8Array([137, 80, 78, 71])], { type: 'image/png' }), {
+          status: 200,
+          headers: {
+            'Content-Type': 'image/png',
+            'Content-Disposition': 'attachment; filename="redacted_doc-img-1.png"',
+          },
+        });
+      }
+      return new Response(JSON.stringify({ detail: 'Not found' }), { status: 404 });
+    });
+
+    vi.stubGlobal('fetch', mockFetch);
+    if (!URL.createObjectURL) {
+      URL.createObjectURL = vi.fn(() => 'blob:mock-protected-image');
+    } else {
+      vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:mock-protected-image');
+    }
+    if (!URL.revokeObjectURL) {
+      URL.revokeObjectURL = vi.fn();
+    }
+
+    render(<App />);
+    const sidebar = screen.getByRole('navigation', { name: /primary sidebar/i });
+    fireEvent.click(within(sidebar).getByRole('button', { name: /Protection Center/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/Manual Region Needed/i)).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Select manual redaction region/i }));
+    expect(
+      screen.getByRole('dialog', { name: /Manual Redaction Region Selection/i })
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Save Region & Apply Redaction/i }));
+
+    await waitFor(() => {
+      expect(patchedManualBbox).toEqual([0.1, 0.2, 0.6, 0.3]);
+      expect(screen.getByText('Verified')).toBeInTheDocument();
+    });
+
+    // Verify password-protected PNG recipient view requires password before showing image preview
+    window.history.pushState({}, '', '/share/img_share_tok');
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Unlock & View Protected Image/i })).toBeInTheDocument();
+    });
+    expect(screen.queryByAltText(/Verified Protected Shared Image/i)).not.toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText(/Share Password Required/i), {
+      target: { value: 'wrongpass' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Unlock & View Protected Image/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Invalid or missing password/i)).toBeInTheDocument();
+    });
+    expect(screen.queryByAltText(/Verified Protected Shared Image/i)).not.toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText(/Share Password Required/i), {
+      target: { value: 'ImgSecret!1' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Unlock & View Protected Image/i }));
+    await waitFor(() => {
+      expect(screen.getByAltText(/Verified Protected Shared Image/i)).toBeInTheDocument();
+    });
+    expect(screen.getByRole('link', { name: /Download Image/i })).toBeInTheDocument();
+
+    window.history.pushState({}, '', '/');
+  });
 });

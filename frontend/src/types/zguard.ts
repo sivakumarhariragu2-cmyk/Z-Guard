@@ -51,6 +51,9 @@ export interface DetectionItem {
   pageNumber?: number;
   detectionMethod?: string;
   needsReview?: boolean;
+  manualBbox?: number[] | null;
+  visualBbox?: number[] | null;
+  hasVisualBbox?: boolean;
 }
 
 export type VerificationStatus = 'not_run' | 'passed' | 'failed' | 'awaiting_backend';

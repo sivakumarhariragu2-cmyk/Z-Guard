@@ -422,7 +422,7 @@ def scan_page_text(
 
     # Person Names (English & Tamil labels + single/multi-word names; same line only after ':')
     name_re = re.compile(
-        r"(?<!Bank\s)(?<!Branch\s)(?<!Company\s)(?<!Project\s)(?<!Document\s)(?:Applicant\s+Name|Employee\s+Name|Customer\s+Name|Full\s+Name|Father(?:'s)?\s+Name|Mother(?:'s)?\s+Name|Spouse\s+Name|\bName|முழுப்\s*பெயர்|விண்ணப்பதாரர்\s*பெயர்|தந்தை\s*பெயர்|பெயர்)[ \t]*[:\-][ \t]*([^\n,;]{2,80})",
+        r"(?<!Bank\s)(?<!Branch\s)(?<!Company\s)(?<!Project\s)(?<!Document\s)(?:Applicant\s+Name|Employee\s+Name|Customer\s+Name|Full\s+Name|Holder\s+Name|Account\s+Holder|Recipient\s+Name|Patient\s+Name|Father(?:'s)?\s+Name|Mother(?:'s)?\s+Name|Spouse\s+Name|\bName|முழுப்\s*பெயர்|விண்ணப்பதாரர்\s*பெயர்|பயனாளர்\s*பெயர்|தந்தை\s*பெயர்|பெயர்)[ \t]*[:\-][ \t]*([^\n,;]{2,80})",
         re.IGNORECASE,
     )
     for m in name_re.finditer(text):
