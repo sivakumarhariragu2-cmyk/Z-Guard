@@ -59,13 +59,20 @@ def _custom_replacement_text(det: DetectionRecord) -> Optional[str]:
     return rep
 
 
-def _find_unicode_font_path() -> Optional[Path]:
-    font_candidates = [
-        Path("C:/Windows/Fonts/Nirmala.ttc"),
-        Path("C:/Windows/Fonts/Nirmala.ttf"),
-        Path("/usr/share/fonts/truetype/noto/NotoSansTamil-Regular.ttf"),
-        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
-    ]
+def _find_unicode_font_path(needs_tamil: bool = True) -> Optional[Path]:
+    if needs_tamil:
+        font_candidates = [
+            Path("C:/Windows/Fonts/Nirmala.ttc"),
+            Path("C:/Windows/Fonts/Nirmala.ttf"),
+            Path("/usr/share/fonts/truetype/noto/NotoSansTamil-Regular.ttf"),
+            Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+        ]
+    else:
+        font_candidates = [
+            Path("C:/Windows/Fonts/Nirmala.ttc"),
+            Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+            Path("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"),
+        ]
     for cand in font_candidates:
         if cand.exists():
             return cand
@@ -95,47 +102,94 @@ def _mask_token(det: DetectionRecord) -> str:
     return f"[REDACTED_{det.category.upper()}]"
 
 
+def _segment_text_by_font(
+    text: str,
+    primary_font: pymupdf.Font,
+    primary_name: str,
+    fallback_font: pymupdf.Font,
+    fallback_name: str,
+) -> List[tuple[str, pymupdf.Font, str]]:
+    """Split text into contiguous runs so missing ASCII/Latin glyphs never drop from the PDF text layer."""
+    if not text:
+        return []
+    runs: List[tuple[str, pymupdf.Font, str]] = []
+    cur_buf: List[str] = []
+    cur_use_primary: Optional[bool] = None
+
+    for ch in text:
+        use_primary = (ord(ch) > 127) and bool(primary_font.has_glyph(ord(ch)))
+        if cur_use_primary is None or use_primary == cur_use_primary:
+            cur_buf.append(ch)
+            cur_use_primary = use_primary
+        else:
+            seg = "".join(cur_buf)
+            runs.append((seg, primary_font if cur_use_primary else fallback_font, primary_name if cur_use_primary else fallback_name))
+            cur_buf = [ch]
+            cur_use_primary = use_primary
+
+    if cur_buf and cur_use_primary is not None:
+        seg = "".join(cur_buf)
+        runs.append((seg, primary_font if cur_use_primary else fallback_font, primary_name if cur_use_primary else fallback_name))
+    return runs
+
+
 def _draw_pdf_replacements(
     page: pymupdf.Page,
     replacement_draws: List[tuple[pymupdf.Rect, str]],
 ) -> None:
     if not replacement_draws:
         return
-    font_path = _find_unicode_font_path()
-    if font_path is not None:
-        font_obj = pymupdf.Font(fontfile=str(font_path))
-        fontname = "zguard_uni"
-        try:
-            page.insert_font(fontname=fontname, fontfile=str(font_path))
-        except Exception:
-            font_obj = pymupdf.Font("helv")
-            fontname = "helv"
-    else:
-        font_obj = pymupdf.Font("helv")
-        fontname = "helv"
+
+    helv_font = pymupdf.Font("helv")
+    has_non_ascii = any(any(ord(ch) > 127 for ch in rep) for _, rep in replacement_draws)
+    uni_font = helv_font
+    uni_name = "helv"
+
+    if has_non_ascii:
+        needs_tamil = any(any(0x0B80 <= ord(ch) <= 0x0BFF for ch in rep) for _, rep in replacement_draws)
+        font_path = _find_unicode_font_path(needs_tamil=needs_tamil)
+        if font_path is not None:
+            try:
+                uni_font = pymupdf.Font(fontfile=str(font_path))
+                uni_name = "zguard_uni"
+                page.insert_font(fontname=uni_name, fontfile=str(font_path))
+            except Exception:
+                uni_font = helv_font
+                uni_name = "helv"
 
     page_w = float(page.rect.width)
+    prepared: List[tuple[pymupdf.Rect, List[tuple[str, pymupdf.Font, str]], float, float]] = []
+
+    # 1. Compute bounding boxes & draw all white backgrounds first so adjacent edits never cover prior text
     for rect, rep_text in replacement_draws:
+        runs = _segment_text_by_font(rep_text, uni_font, uni_name, helv_font, "helv")
         box_w = max(12.0, float(rect.width))
         box_h = max(8.0, float(rect.height))
         fontsize = max(6.5, min(13.0, box_h * 0.78))
-        text_w = font_obj.text_length(rep_text, fontsize=fontsize)
+        text_w = sum(fobj.text_length(seg, fontsize=fontsize) for seg, fobj, _ in runs)
         if text_w > box_w - 2.0 and box_w > 16.0:
             scaled = fontsize * ((box_w - 2.0) / max(text_w, 1.0))
             fontsize = max(6.0, scaled)
-            text_w = font_obj.text_length(rep_text, fontsize=fontsize)
+            text_w = sum(fobj.text_length(seg, fontsize=fontsize) for seg, fobj, _ in runs)
 
         bg_x1 = min(page_w - 4.0, max(float(rect.x1), float(rect.x0) + text_w + 4.0))
         bg_rect = pymupdf.Rect(float(rect.x0), float(rect.y0), bg_x1, float(rect.y1))
         page.draw_rect(bg_rect, color=None, fill=(1, 1, 1))
         baseline_y = min(float(rect.y1) - 1.0, float(rect.y0) + (box_h + fontsize * 0.72) / 2.0)
-        page.insert_text(
-            pymupdf.Point(float(rect.x0) + 1.5, baseline_y),
-            rep_text,
-            fontname=fontname,
-            fontsize=fontsize,
-            color=(0.05, 0.05, 0.05),
-        )
+        prepared.append((rect, runs, fontsize, baseline_y))
+
+    # 2. Insert visible replacement text in the PDF text layer
+    for rect, runs, fontsize, baseline_y in prepared:
+        cursor_x = float(rect.x0) + 1.5
+        for seg, fobj, fname in runs:
+            page.insert_text(
+                pymupdf.Point(cursor_x, baseline_y),
+                seg,
+                fontname=fname,
+                fontsize=fontsize,
+                color=(0.05, 0.05, 0.05),
+            )
+            cursor_x += fobj.text_length(seg, fontsize=fontsize)
 
 
 def _norm_alnum(s: str) -> str:

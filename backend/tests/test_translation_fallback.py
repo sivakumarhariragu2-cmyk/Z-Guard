@@ -17,6 +17,7 @@ from app.services.protection.translator import (
     AutoProtectedTranslationProvider,
     LocalProtectedTranslationProvider,
     MyMemoryTranslationProvider,
+    SarvamTranslationProvider,
     TranslationNotConfiguredError,
     _split_text_chunks,
 )
@@ -31,6 +32,7 @@ def client(tmp_path: Path):
         storage_dir=str(storage_path),
         allow_model_download=False,
         enable_external_translation_fallback=True,
+        sarvam_api_key="",
     )
 
     engine = create_engine(
@@ -80,12 +82,20 @@ def test_provider_selection_prefers_marian_when_available_and_falls_back_when_un
         assert auto.uses_external_fallback() is False
 
     with patch.object(LocalProtectedTranslationProvider, "is_configured", return_value=False), \
+         patch.object(SarvamTranslationProvider, "is_configured", return_value=True):
+        selected = auto.active_provider()
+        assert selected.name == "sarvam_mayura_en_ta"
+        assert auto.uses_external_fallback() is True
+
+    with patch.object(LocalProtectedTranslationProvider, "is_configured", return_value=False), \
+         patch.object(SarvamTranslationProvider, "is_configured", return_value=False), \
          patch.object(MyMemoryTranslationProvider, "is_configured", return_value=True):
         selected = auto.active_provider()
         assert selected.name == "mymemory_free_en_ta"
         assert auto.uses_external_fallback() is True
 
     with patch.object(LocalProtectedTranslationProvider, "is_configured", return_value=False), \
+         patch.object(SarvamTranslationProvider, "is_configured", return_value=False), \
          patch.object(MyMemoryTranslationProvider, "is_configured", return_value=False):
         with pytest.raises(TranslationNotConfiguredError):
             auto.active_provider()
@@ -512,3 +522,121 @@ def test_rejected_detections_never_sent_to_mymemory_but_preserved_in_original_ar
                 assert rejected_email in xml_str
                 assert approved_email not in xml_str
                 assert "ABCPXXXXXF" in xml_str
+
+
+def test_sarvam_mayura_en_to_ta_ta_to_en_privacy_and_mymemory_fallback(client):
+    tc, _ = client
+    pdf_bytes = _create_pdf(
+        [
+            "Approved: approved.secret@example.com\n"
+            "Rejected: rejected.keep@example.com\n"
+            "Phone: 9876543210\n"
+            "PAN: ABCPD1234F\n"
+            "The security audit report is ready."
+        ]
+    )
+    up = tc.post("/api/v1/documents/upload", files={"file": ("sarvam_tr.pdf", pdf_bytes, "application/pdf")})
+    doc_id = up.json()["document"]["id"]
+    tc.post(f"/api/v1/documents/{doc_id}/extract")
+    dets = tc.post(f"/api/v1/documents/{doc_id}/scan", json={}).json()["detections"]
+
+    for d in dets:
+        vp = d["value_preview"]
+        if d["category"] == "email" and vp.startswith("appr"):
+            tc.patch(f"/api/v1/documents/{doc_id}/detections/{d['id']}", json={"status": "approved"})
+        elif d["category"] == "email" and vp.startswith("reje"):
+            tc.patch(f"/api/v1/documents/{doc_id}/detections/{d['id']}", json={"status": "rejected"})
+        elif d["category"] == "pan":
+            tc.patch(
+                f"/api/v1/documents/{doc_id}/detections/{d['id']}",
+                json={"status": "edited", "edited_replacement": "ABCPXXXXXF"},
+            )
+
+    sarvam_calls: list[dict] = []
+
+    def fake_sarvam_post(self, url, headers=None, json=None, **kwargs):
+        sarvam_calls.append({"url": url, "headers": headers or {}, "json": json or {}})
+        tgt = (json or {}).get("target_language_code")
+        if tgt == "ta-IN":
+            return _mock_mymemory_response(200, {"translated_text": "பாதுகாப்பு தணிக்கை அறிக்கை தயாராக உள்ளது."})
+        return _mock_mymemory_response(200, {"translated_text": "The security audit report is ready."})
+
+    # 1. Sarvam primary external provider for EN -> TA
+    sarvam_settings = Settings(
+        database_url=tc.app.dependency_overrides[get_settings]().database_url,
+        storage_dir=tc.app.dependency_overrides[get_settings]().storage_dir,
+        allow_model_download=False,
+        enable_external_translation_fallback=True,
+        sarvam_api_key="test-key-not-real",
+    )
+    orig_override = tc.app.dependency_overrides[get_settings]
+    tc.app.dependency_overrides[get_settings] = lambda: sarvam_settings
+    try:
+        with patch("app.services.protection.translator.get_settings", return_value=sarvam_settings), \
+             patch.object(LocalProtectedTranslationProvider, "is_configured", return_value=False), \
+             patch.object(httpx.Client, "post", fake_sarvam_post):
+            tr = tc.post(f"/api/v1/documents/{doc_id}/translate", json={"target_language": "ta"})
+            assert tr.status_code == 200, tr.text
+            data = tr.json()
+            assert data["provider"] == "sarvam_mayura_en_ta"
+            assert "[REDACTED_EMAIL]" in data["full_translated_text"]
+            assert "[REDACTED_PHONE]" in data["full_translated_text"]
+            assert "[REDACTED_PAN]" in data["full_translated_text"]
+            assert re.search(r"[\u0B80-\u0BFF]", data["full_translated_text"])
+
+        assert sarvam_calls
+        for c in sarvam_calls:
+            assert c["url"].endswith("/translate")
+            assert c["headers"].get("api-subscription-key") == "test-key-not-real"
+            assert c["json"].get("model") == "mayura:v1"
+            assert c["json"].get("source_language_code") == "en-IN"
+            assert c["json"].get("target_language_code") == "ta-IN"
+            sent = c["json"].get("input", "")
+            assert "approved.secret@example.com" not in sent
+            assert "rejected.keep@example.com" not in sent
+            assert "9876543210" not in sent
+            assert "ABCPD1234F" not in sent
+            assert "ABCPXXXXXF" not in sent
+            assert "[REDACTED_" not in sent
+
+        # 2. Sarvam TA -> EN
+        with patch("app.services.protection.translator.get_settings", return_value=sarvam_settings), \
+             patch.object(httpx.Client, "post", fake_sarvam_post):
+            res_en = SarvamTranslationProvider().translate_pages(
+                [MaskedPage(1, "தணிக்கை அறிக்கை [REDACTED_EMAIL] தயாராக உள்ளது.", 1)],
+                target_language="en",
+            )
+            assert res_en.provider == "sarvam_mayura_en_ta"
+            assert "[REDACTED_EMAIL]" in res_en.full_translated_text
+            assert "The security audit report is ready." in res_en.full_translated_text
+
+        # 3. Sarvam 429/401/402/403/5xx/timeout falls back to MyMemory when available
+        for code in (401, 402, 403, 429, 503):
+            with patch("app.services.protection.translator.get_settings", return_value=sarvam_settings), \
+                 patch.object(LocalProtectedTranslationProvider, "is_configured", return_value=False), \
+                 patch.object(httpx.Client, "post", return_value=_mock_mymemory_response(code, {"error": "err"})), \
+                 patch.object(
+                     httpx.Client,
+                     "get",
+                     return_value=_mock_mymemory_response(
+                         200,
+                         {"responseStatus": 200, "responseData": {"translatedText": "பாதுகாப்பு அறிக்கை."}},
+                     ),
+                 ):
+                fb = tc.post(f"/api/v1/documents/{doc_id}/translate", json={"target_language": "ta"})
+                assert fb.status_code == 200, fb.text
+                assert fb.json()["provider"] == "mymemory_free_en_ta"
+
+        # 4. When MyMemory is disabled, Sarvam error statuses propagate cleanly
+        with patch("app.services.protection.translator.get_settings", return_value=sarvam_settings), \
+             patch.object(LocalProtectedTranslationProvider, "is_configured", return_value=False), \
+             patch.object(MyMemoryTranslationProvider, "is_configured", return_value=False):
+            for code in (401, 402, 403, 429, 503):
+                with patch.object(httpx.Client, "post", return_value=_mock_mymemory_response(code, {})):
+                    err_resp = tc.post(f"/api/v1/documents/{doc_id}/translate", json={"target_language": "ta"})
+                    assert err_resp.status_code == code
+            with patch.object(httpx.Client, "post", side_effect=httpx.ReadTimeout("timeout")):
+                to_resp = tc.post(f"/api/v1/documents/{doc_id}/translate", json={"target_language": "ta"})
+                assert to_resp.status_code == 504
+    finally:
+        tc.app.dependency_overrides[get_settings] = orig_override

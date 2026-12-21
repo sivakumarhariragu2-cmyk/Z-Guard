@@ -495,30 +495,117 @@ class MyMemoryTranslationProvider(TranslationProvider):
         )
 
 
-class AutoProtectedTranslationProvider(TranslationProvider):
+class SarvamTranslationProvider(TranslationProvider):
     """
-    Selects the offline MarianMT provider when cached/enabled locally, otherwise falls back
-    to the zero-RAM MyMemory provider without loading PyTorch or MarianMT weights.
+    Sarvam Mayura external translation provider (`mayura:v1`) reusing SARVAM_API_KEY.
+    Strictly translates already-masked prose while keeping [REDACTED_*] placeholders local.
     """
 
-    name = "auto_en_ta"
-
-    def __init__(self) -> None:
-        self.primary = LocalProtectedTranslationProvider()
-        self.fallback = MyMemoryTranslationProvider()
-
-    def active_provider(self) -> TranslationProvider:
-        if self.primary.is_configured():
-            return self.primary
-        if self.fallback.is_configured():
-            return self.fallback
-        raise TranslationNotConfiguredError("Translation provider not configured")
-
-    def uses_external_fallback(self) -> bool:
-        return (not self.primary.is_configured()) and self.fallback.is_configured()
+    name = "sarvam_mayura_en_ta"
 
     def is_configured(self) -> bool:
-        return self.primary.is_configured() or self.fallback.is_configured()
+        settings = get_settings()
+        return bool(settings.enable_external_translation_fallback and settings.is_sarvam_configured)
+
+    def _translate_chunk(
+        self,
+        chunk: str,
+        source_code: str,
+        target_code: str,
+        client: httpx.Client,
+        endpoint: str,
+        api_key: str,
+    ) -> str:
+        try:
+            resp = client.post(
+                endpoint,
+                headers={
+                    "api-subscription-key": api_key,
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "input": chunk,
+                    "source_language_code": source_code,
+                    "target_language_code": target_code,
+                    "model": "mayura:v1",
+                },
+            )
+        except httpx.TimeoutException as exc:
+            raise TranslationServiceError(
+                "Sarvam translation provider timed out.",
+                status_code=504,
+            ) from exc
+        except httpx.RequestError as exc:
+            raise TranslationServiceError(
+                "Network unavailable while contacting Sarvam translation provider.",
+                status_code=503,
+            ) from exc
+
+        if resp.status_code in {401, 403}:
+            raise TranslationServiceError(
+                "Sarvam translation access denied or API key unauthorized.",
+                status_code=resp.status_code,
+            )
+        if resp.status_code == 402:
+            raise TranslationServiceError(
+                "Sarvam translation credits exhausted.",
+                status_code=402,
+            )
+        if resp.status_code == 429:
+            raise TranslationServiceError(
+                "Sarvam translation rate limit or quota exceeded.",
+                status_code=429,
+            )
+        if resp.status_code >= 500:
+            raise TranslationServiceError(
+                "Sarvam translation service unavailable.",
+                status_code=503,
+            )
+        if resp.status_code != 200:
+            raise TranslationServiceError(
+                f"Sarvam translation returned unexpected status {resp.status_code}.",
+                status_code=502,
+            )
+
+        try:
+            payload = resp.json()
+        except ValueError as exc:
+            raise TranslationServiceError(
+                "Sarvam translation returned malformed response.",
+                status_code=502,
+            ) from exc
+
+        translated = str(payload.get("translated_text") or "").strip()
+        if not translated:
+            raise TranslationServiceError(
+                "Incomplete translation returned by Sarvam translation provider.",
+                status_code=502,
+            )
+        return translated
+
+    def _translate_core(
+        self,
+        core: str,
+        source_code: str,
+        target_code: str,
+        client: httpx.Client,
+        endpoint: str,
+        api_key: str,
+        chunk_budget: list[int],
+    ) -> str:
+        chunks = _split_text_chunks(core, max_utf8_bytes=800)
+        if not chunks:
+            return core
+        chunk_budget[0] += len(chunks)
+        if chunk_budget[0] > _MAX_EXTERNAL_CHUNKS:
+            raise TranslationServiceError(
+                "Document exceeds external translation size limit. Please translate fewer pages or use offline mode.",
+                status_code=413,
+            )
+        return " ".join(
+            self._translate_chunk(ch, source_code, target_code, client, endpoint, api_key)
+            for ch in chunks
+        )
 
     def translate_pages(
         self,
@@ -527,4 +614,110 @@ class AutoProtectedTranslationProvider(TranslationProvider):
     ) -> TranslationResult:
         if not self.is_configured():
             raise TranslationNotConfiguredError("Translation provider not configured")
-        return self.active_provider().translate_pages(masked_pages, target_language)
+
+        lang, scripts, combined_source = _prepare_translation_direction(masked_pages, target_language)
+        source_code = "en-IN" if lang == "ta" else "ta-IN"
+        target_code = "ta-IN" if lang == "ta" else "en-IN"
+
+        settings = get_settings()
+        api_key = settings.sarvam_api_key.strip()
+        endpoint = f"{settings.sarvam_base_url.rstrip('/')}/translate"
+        timeout = float(settings.sarvam_timeout_seconds)
+        chunk_budget = [0]
+
+        translated_pages: List[TranslatedPageResult] = []
+        with httpx.Client(timeout=timeout, follow_redirects=False) as client:
+            for p in masked_pages:
+                translated_lines: List[str] = []
+                for ln in p.text.splitlines():
+                    ln_scripts = detect_scripts(_PLACEHOLDER_RE.sub("", ln))
+                    if lang == "ta" and "Latin" not in ln_scripts:
+                        translated_lines.append(ln)
+                    elif lang == "en" and "Tamil" not in ln_scripts:
+                        translated_lines.append(ln)
+                    else:
+                        translated_lines.append(
+                            _translate_line_preserving_placeholders(
+                                ln,
+                                lambda core: self._translate_core(
+                                    core, source_code, target_code, client, endpoint, api_key, chunk_budget
+                                ),
+                            )
+                        )
+                translated_pages.append(
+                    TranslatedPageResult(
+                        page_number=p.page_number,
+                        translated_text="\n".join(translated_lines),
+                        placeholders_preserved=p.replacements_applied,
+                    )
+                )
+
+        full_text = _validate_translated_pages(masked_pages, translated_pages, lang, combined_source)
+        total_placeholders = sum(p.replacements_applied for p in masked_pages)
+        return TranslationResult(
+            provider=self.name,
+            source_scripts=scripts,
+            target_language=lang,
+            target_language_name=SUPPORTED_TARGET_LANGUAGES[lang],
+            pages=translated_pages,
+            full_translated_text=full_text,
+            placeholders_preserved=total_placeholders,
+            limitation_note=(
+                "Sarvam Mayura Translation: Only [REDACTED_*]-masked prose is transmitted; "
+                "original sensitive values are never sent."
+            ),
+        )
+
+
+class AutoProtectedTranslationProvider(TranslationProvider):
+    """
+    Provider priority:
+    1. Offline MarianMT when local models/downloads are enabled.
+    2. Sarvam Mayura (`mayura:v1`) when SARVAM_API_KEY is configured.
+    3. Free MyMemory fallback when Sarvam is unconfigured or fails/reaches quota.
+    """
+
+    name = "auto_en_ta"
+
+    def __init__(self) -> None:
+        self.primary = LocalProtectedTranslationProvider()
+        self.sarvam = SarvamTranslationProvider()
+        self.fallback = MyMemoryTranslationProvider()
+
+    def active_provider(self) -> TranslationProvider:
+        if self.primary.is_configured():
+            return self.primary
+        if self.sarvam.is_configured():
+            return self.sarvam
+        if self.fallback.is_configured():
+            return self.fallback
+        raise TranslationNotConfiguredError("Translation provider not configured")
+
+    def uses_external_fallback(self) -> bool:
+        return (not self.primary.is_configured()) and (
+            self.sarvam.is_configured() or self.fallback.is_configured()
+        )
+
+    def is_configured(self) -> bool:
+        return (
+            self.primary.is_configured()
+            or self.sarvam.is_configured()
+            or self.fallback.is_configured()
+        )
+
+    def translate_pages(
+        self,
+        masked_pages: List[MaskedPage],
+        target_language: str,
+    ) -> TranslationResult:
+        if not self.is_configured():
+            raise TranslationNotConfiguredError("Translation provider not configured")
+        provider = self.active_provider()
+        if provider is self.sarvam:
+            try:
+                return self.sarvam.translate_pages(masked_pages, target_language)
+            except TranslationServiceError:
+                if self.fallback.is_configured():
+                    return self.fallback.translate_pages(masked_pages, target_language)
+                raise
+        return provider.translate_pages(masked_pages, target_language)

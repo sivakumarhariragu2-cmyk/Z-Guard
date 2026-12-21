@@ -363,3 +363,103 @@ def test_verification_fails_when_edited_replacement_missing_or_original_leaks(tm
     )
     assert res.overall_status == "Failed"
     assert any("missing" in r.lower() or "replacement" in r.lower() for r in res.failure_reasons)
+
+
+def test_ifsc_code_pdf_edited_replacement_verification_and_missing_failure(client, tmp_path: Path):
+    tc, _, _ = client
+    pdf = pymupdf.open()
+    page = pdf.new_page()
+    page.insert_text((50, 72), "Primary IFSC: SBIN0001234")
+    page.insert_text((50, 108), "Secondary IFSC: HDFC0009876")
+    pdf_bytes = pdf.tobytes()
+    pdf.close()
+
+    doc_id, dets = _upload_extract_scan(tc, "ifsc_sample.pdf", pdf_bytes, "application/pdf")
+    ifsc_dets = [d for d in dets if d["category"] == "ifsc"]
+    assert len(ifsc_dets) == 2
+
+    for d in ifsc_dets:
+        rep = "SBINXXXX234" if d["value_preview"].startswith("SBIN") else "IFSC_MASKED"
+        r = tc.patch(
+            f"/api/v1/documents/{doc_id}/detections/{d['id']}",
+            json={"status": "edited", "edited_replacement": rep},
+        )
+        assert r.status_code == 200, r.text
+
+    # Regenerate protected PDF and verify independently
+    red = tc.post(f"/api/v1/documents/{doc_id}/redact", json={"strip_metadata": True})
+    assert red.status_code == 200, red.text
+
+    ver = tc.post(f"/api/v1/documents/{doc_id}/verify").json()
+    assert ver["status"] == "Verified", ver
+    assert ver["download_allowed"] is True
+    rep_chk = next((c for c in ver["checks"] if c["id"] == "chk-replacement"), None)
+    assert rep_chk is not None and rep_chk["status"] == "passed"
+
+    dl = tc.get(f"/api/v1/documents/{doc_id}/redacted/download")
+    assert dl.status_code == 200
+    out_pdf = pymupdf.open(stream=dl.content, filetype="pdf")
+    out_text = out_pdf.load_page(0).get_text("text")
+    out_pdf.close()
+
+    assert "SBIN0001234" not in out_text
+    assert "HDFC0009876" not in out_text
+    assert "SBINXXXX234" in out_text
+    assert "IFSC_MASKED" in out_text
+
+    # Verify font segmentation keeps ASCII IFSC replacements extractable even if Unicode font lacks ASCII
+    from app.services.protection.redactor import _segment_text_by_font
+
+    class _TamilOnlyMockFont:
+        def has_glyph(self, cp: int) -> bool:
+            return 0x0B80 <= cp <= 0x0BFF
+
+        def text_length(self, s: str, fontsize: float = 10.0) -> float:
+            return float(len(s)) * fontsize * 0.6
+
+    helv = pymupdf.Font("helv")
+    segs = _segment_text_by_font("SBINXXXX234", _TamilOnlyMockFont(), "zguard_uni", helv, "helv")
+    assert segs == [("SBINXXXX234", helv, "helv")]
+
+    # Negative check: verifier must fail if expected IFSC replacement is absent from protected PDF text layer
+    orig = tmp_path / "ifsc_orig.pdf"
+    prot = tmp_path / "ifsc_missing_rep.pdf"
+    p1 = pymupdf.open()
+    p1.new_page().insert_text((50, 72), "IFSC: SBIN0001234")
+    p1.save(str(orig))
+    p1.close()
+
+    p2 = pymupdf.open()
+    p2.new_page().insert_text((50, 72), "IFSC: [OTHER]")
+    p2.save(str(prot))
+    p2.close()
+
+    det = DetectionRecord(
+        id="det-ifsc-fail",
+        document_id="doc-ifsc-fail",
+        category="ifsc",
+        label="IFSC Code",
+        page_number=1,
+        start_offset=6,
+        end_offset=17,
+        raw_value="SBIN0001234",
+        value_masked="SBIN***1234",
+        confidence=0.94,
+        risk_level="medium",
+        detection_method="regex+format",
+        location="Page 1",
+        status="edited",
+        edited_replacement="SBINXXXX234",
+    )
+    fail_res = verify_protected_document(
+        extension="pdf",
+        original_path=orig,
+        expected_original_sha256=hashlib.sha256(orig.read_bytes()).hexdigest(),
+        protected_path=prot,
+        detections=[det],
+        expected_pages_redacted=[1],
+        expected_regions_count=1,
+        extraction_pages=[{"page_number": 1, "text": "IFSC: SBIN0001234"}],
+    )
+    assert fail_res.overall_status == "Failed"
+    assert any("IFSC Code" in r and "missing" in r.lower() for r in fail_res.failure_reasons)
