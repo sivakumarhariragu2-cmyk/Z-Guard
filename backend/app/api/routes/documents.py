@@ -49,6 +49,7 @@ from app.services.extraction.extractors import ExtractionError
 from app.services.protection.redactor import RedactionError
 from app.services.protection.translator import (
     TranslationNotConfiguredError,
+    TranslationServiceError,
     UnsupportedLanguageError,
 )
 from app.services.reporting.reports import (
@@ -285,6 +286,8 @@ def translate_document_route(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except TranslationNotConfiguredError as exc:
         raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail=str(exc)) from exc
+    except TranslationServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     except (UnsupportedLanguageError, ValueError) as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 

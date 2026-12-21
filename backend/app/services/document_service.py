@@ -41,7 +41,7 @@ from app.services.extraction.extractors import ExtractionError, extract_document
 from app.services.extraction.language import detect_scripts
 from app.services.ocr.sarvam_provider import SarvamDocumentAiProvider
 from app.services.ocr.visual_lines import remap_corrected_ocr_lines
-from app.services.protection.masking import build_protected_pages
+from app.services.protection.masking import MaskedPage, build_protected_pages
 from app.services.protection.redactor import (
     RedactionError,
     _norm_alnum,
@@ -50,7 +50,7 @@ from app.services.protection.redactor import (
 )
 from app.services.protection.summarizer import summarize_protected_pages
 from app.services.protection.translator import (
-    LocalProtectedTranslationProvider,
+    AutoProtectedTranslationProvider,
     TranslationNotConfiguredError,
     UnsupportedLanguageError,
 )
@@ -773,11 +773,15 @@ def review_detection(
     return _detection_to_out(det, _load_ext_pages(db, document_id))
 
 
-_translation_provider = LocalProtectedTranslationProvider()
+_translation_provider = AutoProtectedTranslationProvider()
 
 
 def _load_protected_pages(
-    db: Session, document_id: str, mask_before_processing: bool
+    db: Session,
+    document_id: str,
+    mask_before_processing: bool,
+    strict_placeholders: bool = False,
+    include_rejected: bool = False,
 ):
     record = db.query(DocumentRecord).filter(DocumentRecord.id == document_id).first()
     if not record:
@@ -796,14 +800,54 @@ def _load_protected_pages(
 
     if mask_before_processing:
         masked_pages, _ = build_protected_pages(
-            ext_data.get("pages", []), detections, include_pending=True
+            ext_data.get("pages", []),
+            detections,
+            include_pending=True,
+            strict_placeholders=strict_placeholders,
+            include_rejected=include_rejected,
         )
     else:
         # Even when user toggles masking off for local-only mode, approved/edited detections remain masked
         masked_pages, _ = build_protected_pages(
-            ext_data.get("pages", []), detections, include_pending=False
+            ext_data.get("pages", []),
+            detections,
+            include_pending=False,
+            strict_placeholders=strict_placeholders,
+            include_rejected=include_rejected,
         )
     return record, masked_pages, detections
+
+
+def _defense_in_depth_mask_external_pages(
+    masked_pages: list[MaskedPage],
+    detections: list[DetectionRecord],
+) -> list[MaskedPage]:
+    """
+    Ensure zero un-scanned, rejected, or residual PII ever reaches an external translation
+    provider, even if /scan was skipped or OCR text was manually edited after scanning.
+    """
+    hardened: list[MaskedPage] = []
+    for mp in masked_pages:
+        text = mp.text
+        extra_replacements = 0
+        matches = sorted(
+            scan_page_text(text, page_number=mp.page_number),
+            key=lambda m: m.start_offset,
+            reverse=True,
+        )
+        for m in matches:
+            token = f"[REDACTED_{m.category.upper()}]"
+            if 0 <= m.start_offset < m.end_offset <= len(text):
+                text = f"{text[:m.start_offset]}{token}{text[m.end_offset:]}"
+                extra_replacements += 1
+        hardened.append(
+            MaskedPage(
+                page_number=mp.page_number,
+                text=text,
+                replacements_applied=mp.replacements_applied + extra_replacements,
+            )
+        )
+    return hardened
 
 
 def translate_document_service(
@@ -812,7 +856,18 @@ def translate_document_service(
     target_language: str,
     mask_before_processing: bool = True,
 ) -> TranslationOut:
-    record, masked_pages, _ = _load_protected_pages(db, document_id, mask_before_processing)
+    # Never send unmasked sensitive values or custom edited values to external fallback providers
+    external_active = _translation_provider.uses_external_fallback()
+    effective_masking = True if external_active else mask_before_processing
+    record, masked_pages, detections = _load_protected_pages(
+        db,
+        document_id,
+        effective_masking,
+        strict_placeholders=external_active,
+        include_rejected=external_active,
+    )
+    if external_active:
+        masked_pages = _defense_in_depth_mask_external_pages(masked_pages, detections)
     result = _translation_provider.translate_pages(masked_pages, target_language)
 
     # Persist translated masked text and invalidate any prior translated artifact verification

@@ -897,4 +897,124 @@ describe('Z-Guard Enterprise Application', () => {
 
     window.history.pushState({}, '', '/');
   });
+
+  it('submits edited visible replacement text from Protection Center and renders Replacement label', async () => {
+    let patchedBody: Record<string, unknown> | null = null;
+    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/v1/documents')) {
+        return new Response(
+          JSON.stringify([
+            {
+              id: 'doc-edit-1',
+              filename: 'sample.pdf',
+              extension: 'pdf',
+              mime_type: 'application/pdf',
+              size_bytes: 1024,
+              sha256: 'hash_edit_1',
+              stage: 'scanned',
+              uploaded_at: new Date().toISOString(),
+            },
+          ]),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith('/api/v1/audit') || url.endsWith('/api/v1/shares')) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url.endsWith('/api/v1/documents/doc-edit-1/extraction')) {
+        return new Response(
+          JSON.stringify({
+            id: 'ext-edit-1',
+            document_id: 'doc-edit-1',
+            method: 'pymupdf',
+            total_pages: 1,
+            needs_review: false,
+            scripts_detected: ['Latin'],
+            full_text: 'Email: hariharan@gmail.com',
+            warnings: [],
+            pages: [
+              {
+                page_number: 1,
+                text: 'Email: hariharan@gmail.com',
+                source: 'digital',
+                confidence: 1,
+                scripts: ['Latin'],
+                needs_review: false,
+                ocr_reviewed: true,
+                warnings: [],
+              },
+            ],
+            extracted_at: new Date().toISOString(),
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith('/api/v1/documents/doc-edit-1/scan')) {
+        return new Response(
+          JSON.stringify({
+            document_id: 'doc-edit-1',
+            total_detections: 1,
+            needs_review_count: 1,
+            detections: [
+              {
+                id: 'det-email-1',
+                document_id: 'doc-edit-1',
+                category: 'email',
+                label: 'Email Address',
+                page_number: 1,
+                start_offset: 7,
+                end_offset: 26,
+                value_preview: 'hari***@gmail.com',
+                confidence: 0.99,
+                risk_level: 'medium',
+                detection_method: 'regex',
+                location: 'Page 1',
+                status: 'pending',
+                has_visual_bbox: true,
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith('/api/v1/documents/doc-edit-1/detections/det-email-1') && init?.method === 'PATCH') {
+        patchedBody = JSON.parse(String(init.body || '{}')) as Record<string, unknown>;
+        return new Response(
+          JSON.stringify({
+            id: 'det-email-1',
+            status: 'edited',
+            edited_replacement: patchedBody.edited_replacement,
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith('/api/v1/audit-logs')) {
+        return new Response(JSON.stringify({ events: [] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    });
+
+    vi.stubGlobal('fetch', mockFetch);
+    render(<App />);
+    const sidebar = screen.getByRole('navigation', { name: /primary sidebar/i });
+    fireEvent.click(within(sidebar).getByRole('button', { name: /Protection Center/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText('Email Address')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Edit replacement/i }));
+    const input = screen.getByLabelText(/Visible replacement text/i);
+    fireEvent.change(input, { target: { value: 'hariXX@gmail.com' } });
+    fireEvent.click(screen.getByRole('button', { name: /^Save$/i }));
+
+    await waitFor(() => {
+      expect(patchedBody).toMatchObject({
+        status: 'edited',
+        edited_replacement: 'hariXX@gmail.com',
+      });
+      expect(screen.getByText(/Replacement: hariXX@gmail.com/i)).toBeInTheDocument();
+    });
+  });
 });

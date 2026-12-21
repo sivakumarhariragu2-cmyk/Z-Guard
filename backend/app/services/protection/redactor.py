@@ -10,7 +10,7 @@ import zipfile
 import cv2
 from docx import Document as DocxDocument
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 import pymupdf
 
 from app.core.security import build_safe_storage_path
@@ -44,27 +44,98 @@ def _target_value(det: DetectionRecord) -> str:
     return det.raw_value
 
 
+def _custom_replacement_text(det: DetectionRecord) -> Optional[str]:
+    """
+    Return the operator-provided replacement text when a detection was edited
+    to a new value different from the original raw sensitive text.
+    """
+    if det.status != "edited" or not det.edited_replacement:
+        return None
+    rep = det.edited_replacement.strip()
+    if not rep:
+        return None
+    if det.raw_value and rep.lower() == det.raw_value.strip().lower():
+        return None
+    return rep
+
+
+def _find_unicode_font_path() -> Optional[Path]:
+    font_candidates = [
+        Path("C:/Windows/Fonts/Nirmala.ttc"),
+        Path("C:/Windows/Fonts/Nirmala.ttf"),
+        Path("/usr/share/fonts/truetype/noto/NotoSansTamil-Regular.ttf"),
+        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+    ]
+    for cand in font_candidates:
+        if cand.exists():
+            return cand
+    return None
+
+
 def _candidate_targets(det: DetectionRecord) -> List[str]:
     """
-    Return ordered search targets for a detection.
-    For edited detections, try the edited text first (e.g. corrected OCR/address), then
-    fall back to the originally scanned raw_value when the edit was a custom mask label.
+    Return ordered search targets to locate and remove from the source document.
+    Always prioritize raw_value (what actually exists in the uploaded file),
+    falling back to edited_replacement only when raw_value is unavailable.
     """
     out: List[str] = []
+    if det.raw_value:
+        out.append(det.raw_value)
     if det.status == "edited" and det.edited_replacement:
         rep = det.edited_replacement.strip()
-        if rep and not (rep.startswith("[") and rep.endswith("]")):
+        if rep and not (rep.startswith("[") and rep.endswith("]")) and rep not in out:
             out.append(rep)
-    if det.raw_value and det.raw_value not in out:
-        out.append(det.raw_value)
     return out
 
 
 def _mask_token(det: DetectionRecord) -> str:
-    if det.status == "edited" and det.edited_replacement:
-        if det.edited_replacement.startswith("[") and det.edited_replacement.endswith("]"):
-            return det.edited_replacement
+    custom = _custom_replacement_text(det)
+    if custom is not None:
+        return custom
     return f"[REDACTED_{det.category.upper()}]"
+
+
+def _draw_pdf_replacements(
+    page: pymupdf.Page,
+    replacement_draws: List[tuple[pymupdf.Rect, str]],
+) -> None:
+    if not replacement_draws:
+        return
+    font_path = _find_unicode_font_path()
+    if font_path is not None:
+        font_obj = pymupdf.Font(fontfile=str(font_path))
+        fontname = "zguard_uni"
+        try:
+            page.insert_font(fontname=fontname, fontfile=str(font_path))
+        except Exception:
+            font_obj = pymupdf.Font("helv")
+            fontname = "helv"
+    else:
+        font_obj = pymupdf.Font("helv")
+        fontname = "helv"
+
+    page_w = float(page.rect.width)
+    for rect, rep_text in replacement_draws:
+        box_w = max(12.0, float(rect.width))
+        box_h = max(8.0, float(rect.height))
+        fontsize = max(6.5, min(13.0, box_h * 0.78))
+        text_w = font_obj.text_length(rep_text, fontsize=fontsize)
+        if text_w > box_w - 2.0 and box_w > 16.0:
+            scaled = fontsize * ((box_w - 2.0) / max(text_w, 1.0))
+            fontsize = max(6.0, scaled)
+            text_w = font_obj.text_length(rep_text, fontsize=fontsize)
+
+        bg_x1 = min(page_w - 4.0, max(float(rect.x1), float(rect.x0) + text_w + 4.0))
+        bg_rect = pymupdf.Rect(float(rect.x0), float(rect.y0), bg_x1, float(rect.y1))
+        page.draw_rect(bg_rect, color=None, fill=(1, 1, 1))
+        baseline_y = min(float(rect.y1) - 1.0, float(rect.y0) + (box_h + fontsize * 0.72) / 2.0)
+        page.insert_text(
+            pymupdf.Point(float(rect.x0) + 1.5, baseline_y),
+            rep_text,
+            fontname=fontname,
+            fontsize=fontsize,
+            color=(0.05, 0.05, 0.05),
+        )
 
 
 def _norm_alnum(s: str) -> str:
@@ -208,14 +279,22 @@ def _redact_pdf(
             ocr_dpi = int(ext_page.get("ocr_dpi", 200) or 200)
             scale = 72.0 / float(ocr_dpi)
 
+            replacement_draws: List[tuple[pymupdf.Rect, str]] = []
+
             for det in page_dets:
                 det_regions = 0
+                custom_rep = _custom_replacement_text(det)
+                fill_color = (1, 1, 1) if custom_rep is not None else (0, 0, 0)
+
                 manual_coords = _parse_manual_bbox(det)
                 if manual_coords is not None:
                     mx0, my0, mx1, my1 = _scale_manual_bbox(
                         manual_coords, float(page.rect.width), float(page.rect.height)
                     )
-                    page.add_redact_annot(pymupdf.Rect(mx0, my0, mx1, my1), fill=(0, 0, 0))
+                    m_rect = pymupdf.Rect(mx0, my0, mx1, my1)
+                    page.add_redact_annot(m_rect, fill=fill_color)
+                    if custom_rep is not None:
+                        replacement_draws.append((m_rect, custom_rep))
                     total_regions += 1
                     det_regions += 1
                     page_had_redactions = True
@@ -224,8 +303,19 @@ def _redact_pdf(
                     # 1. Try digital PDF text search first
                     quads = page.search_for(target, quads=True)
                     if quads:
+                        prev_rect: Optional[pymupdf.Rect] = None
                         for quad in quads:
-                            page.add_redact_annot(quad, fill=(0, 0, 0))
+                            page.add_redact_annot(quad, fill=fill_color)
+                            if custom_rep is not None:
+                                q_rect = quad.rect if hasattr(quad, "rect") else pymupdf.Rect(quad)
+                                is_wrapped_cont = (
+                                    prev_rect is not None
+                                    and abs(q_rect.y0 - prev_rect.y1) < 5.0
+                                    and prev_rect.x0 > q_rect.x0
+                                )
+                                if not is_wrapped_cont:
+                                    replacement_draws.append((q_rect, custom_rep))
+                                prev_rect = q_rect
                             total_regions += 1
                             det_regions += 1
                             page_had_redactions = True
@@ -246,7 +336,9 @@ def _redact_pdf(
                                 sx1 * scale,
                                 sy1 * scale,
                             )
-                            page.add_redact_annot(rect, fill=(0, 0, 0))
+                            page.add_redact_annot(rect, fill=fill_color)
+                            if custom_rep is not None:
+                                replacement_draws.append((rect, custom_rep))
                             total_regions += 1
                             det_regions += 1
                             page_had_redactions = True
@@ -258,6 +350,7 @@ def _redact_pdf(
 
             if page_had_redactions:
                 page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_PIXELS)
+                _draw_pdf_replacements(page, replacement_draws)
                 pages_modified.add(page_num)
 
         if unmatched_dets or total_regions == 0:
@@ -749,8 +842,38 @@ def _redact_image(
     regions_drawn = 0
     unmatched_image: List[str] = []
     img_h, img_w = float(rgb.shape[0]), float(rgb.shape[1])
+    image_replacements: List[tuple[int, int, int, int, str, tuple[int, int, int], tuple[int, int, int]]] = []
+
+    def _sample_bg(x0: int, y0: int, x1: int, y1: int) -> tuple[int, int, int]:
+        h_max, w_max = rgb.shape[0], rgb.shape[1]
+        samples = []
+        if y0 >= 3:
+            samples.append(rgb[max(0, y0 - 3):y0, x0:x1].reshape(-1, 3))
+        if y1 + 3 <= h_max:
+            samples.append(rgb[y1:min(h_max, y1 + 3), x0:x1].reshape(-1, 3))
+        if x0 >= 3:
+            samples.append(rgb[y0:y1, max(0, x0 - 3):x0].reshape(-1, 3))
+        if x1 + 3 <= w_max:
+            samples.append(rgb[y0:y1, x1:min(w_max, x1 + 3)].reshape(-1, 3))
+        valid = [s for s in samples if s.size > 0]
+        if not valid:
+            return (255, 255, 255)
+        med = np.median(np.vstack(valid), axis=0)
+        return (int(med[0]), int(med[1]), int(med[2]))
+
+    def _apply_region(x0: int, y0: int, x1: int, y1: int, custom_rep: Optional[str]) -> None:
+        if custom_rep is None:
+            cv2.rectangle(rgb, (x0, y0), (x1, y1), (0, 0, 0), thickness=-1)
+        else:
+            bg = _sample_bg(x0, y0, x1, y1)
+            cv2.rectangle(rgb, (x0, y0), (x1, y1), bg, thickness=-1)
+            lum = 0.299 * bg[0] + 0.587 * bg[1] + 0.114 * bg[2]
+            ink = (245, 245, 245) if lum < 128 else (15, 15, 15)
+            image_replacements.append((x0, y0, x1, y1, custom_rep, bg, ink))
+
     for det in approved_dets:
         det_drawn = 0
+        custom_rep = _custom_replacement_text(det)
         manual_coords = _parse_manual_bbox(det)
         if manual_coords is not None:
             mx0, my0, mx1, my1 = _scale_manual_bbox(manual_coords, img_w, img_h)
@@ -759,7 +882,7 @@ def _redact_image(
             x1 = min(rgb.shape[1], int(round(mx1)) + 2)
             y1 = min(rgb.shape[0], int(round(my1)) + 2)
             if x1 > x0 and y1 > y0:
-                cv2.rectangle(rgb, (x0, y0), (x1, y1), (0, 0, 0), thickness=-1)
+                _apply_region(x0, y0, x1, y1, custom_rep)
                 regions_drawn += 1
                 det_drawn += 1
 
@@ -777,9 +900,10 @@ def _redact_image(
                     y0 = max(0, int(round(sy0)) - pad)
                     x1 = min(rgb.shape[1], int(round(sx1)) + pad)
                     y1 = min(rgb.shape[0], int(round(sy1)) + pad)
-                    cv2.rectangle(rgb, (x0, y0), (x1, y1), (0, 0, 0), thickness=-1)
-                    regions_drawn += 1
-                    det_drawn += 1
+                    if x1 > x0 and y1 > y0:
+                        _apply_region(x0, y0, x1, y1, custom_rep)
+                        regions_drawn += 1
+                        det_drawn += 1
             if det_drawn > 0:
                 break
 
@@ -794,6 +918,38 @@ def _redact_image(
         )
 
     clean_img = Image.fromarray(rgb)
+    if image_replacements:
+        draw = ImageDraw.Draw(clean_img)
+        font_path = _find_unicode_font_path()
+        for x0, y0, x1, y1, rep_text, bg_color, ink_color in image_replacements:
+            box_w = max(20, x1 - x0)
+            box_h = max(14, y1 - y0)
+            font_size = max(11, min(42, int(box_h * 0.72)))
+            font_obj = None
+            while font_size >= 11:
+                try:
+                    font_obj = (
+                        ImageFont.truetype(str(font_path), size=font_size)
+                        if font_path is not None
+                        else ImageFont.load_default()
+                    )
+                except Exception:
+                    font_obj = ImageFont.load_default()
+                    break
+                tb = draw.textbbox((0, 0), rep_text, font=font_obj)
+                tw = tb[2] - tb[0]
+                if tw <= box_w - 4 or font_path is None:
+                    break
+                font_size -= 1
+            tb = draw.textbbox((0, 0), rep_text, font=font_obj)
+            tw = tb[2] - tb[0]
+            th = tb[3] - tb[1]
+            # Expand background fill if replacement text is wider than original box
+            if x0 + tw + 6 > x1:
+                ext_x1 = min(clean_img.width - 1, x0 + tw + 6)
+                draw.rectangle([x0, y0, ext_x1, y1], fill=bg_color)
+            text_y = y0 + max(0, (box_h - th) // 2) - tb[1]
+            draw.text((x0 + 2, text_y), rep_text, font=font_obj, fill=ink_color)
     pil_format = "JPEG" if ext in {"jpg", "jpeg"} else "PNG"
     clean_img.save(str(output_path), format=pil_format)
     mime = "image/jpeg" if pil_format == "JPEG" else "image/png"
@@ -891,19 +1047,8 @@ def render_translated_protected_pdf(
     output_id = f"redacted_translated_{document_id}_{uuid.uuid4().hex[:8]}"
     output_path = build_safe_storage_path(storage_root, output_id, "pdf")
 
-    font_candidates = [
-        Path("C:/Windows/Fonts/Nirmala.ttc"),
-        Path("C:/Windows/Fonts/Nirmala.ttf"),
-        Path("/usr/share/fonts/truetype/noto/NotoSansTamil-Regular.ttf"),
-        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
-    ]
-    font_obj = None
-    for cand in font_candidates:
-        if cand.exists():
-            font_obj = pymupdf.Font(fontfile=str(cand))
-            break
-    if font_obj is None:
-        font_obj = pymupdf.Font("helv")
+    font_path = _find_unicode_font_path()
+    font_obj = pymupdf.Font(fontfile=str(font_path)) if font_path is not None else pymupdf.Font("helv")
 
     det_list = [d for d in (detections or []) if d.status != "rejected"]
     # Map token -> (display_label, max raw character length)

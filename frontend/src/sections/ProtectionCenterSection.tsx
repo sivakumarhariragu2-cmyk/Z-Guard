@@ -306,7 +306,9 @@ export const ProtectionCenterSection: React.FC = () => {
                             </span>
                           </div>
                           <div className="font-mono text-cyan-200">
-                            {det.editedReplacement ?? det.valuePreview}
+                            {det.status === 'edited' && det.editedReplacement
+                              ? `Replacement: ${det.editedReplacement}`
+                              : det.editedReplacement ?? det.valuePreview}
                           </div>
                           {det.status === 'rejected' && det.rejectionReason && (
                             <div className="text-[11px] text-slate-400">
@@ -319,6 +321,8 @@ export const ProtectionCenterSection: React.FC = () => {
                           <div className="flex flex-wrap items-center gap-2">
                             <input
                               type="text"
+                              placeholder="Enter visible replacement text"
+                              aria-label="Visible replacement text"
                               value={editValue}
                               onChange={(e) => setEditValue(e.target.value)}
                               className="rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-xs text-white"

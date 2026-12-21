@@ -14,6 +14,8 @@ class Settings(BaseSettings):
     storage_dir: str = "./storage"
     model_cache_dir: str = ""
     allow_model_download: bool = False
+    enable_external_translation_fallback: bool = True
+    mymemory_timeout_seconds: float = 15.0
     max_upload_mb: int = 25
     allowed_extensions: str = "pdf,docx,png,jpg,jpeg,txt,csv,json,md"
     cors_origins: str = (

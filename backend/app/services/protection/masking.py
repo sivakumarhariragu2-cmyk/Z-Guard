@@ -14,6 +14,8 @@ def build_protected_pages(
     pages: list[dict],
     detections: Iterable[DetectionRecord],
     include_pending: bool = True,
+    strict_placeholders: bool = False,
+    include_rejected: bool = False,
 ) -> tuple[List[MaskedPage], int]:
     """
     Replace sensitive spans in extracted page text with safe placeholders.
@@ -23,7 +25,7 @@ def build_protected_pages(
     """
     det_by_page: dict[int, list[DetectionRecord]] = {}
     for det in detections:
-        if det.status == "rejected":
+        if det.status == "rejected" and not include_rejected:
             continue
         if det.status == "pending" and not include_pending:
             continue
@@ -43,7 +45,14 @@ def build_protected_pages(
 
         count = 0
         for det in page_dets:
-            placeholder = det.edited_replacement or f"[REDACTED_{det.category.upper()}]"
+            if strict_placeholders:
+                rep = (det.edited_replacement or "").strip()
+                if rep.startswith("[") and rep.endswith("]") and " " not in rep:
+                    placeholder = rep
+                else:
+                    placeholder = f"[REDACTED_{det.category.upper()}]"
+            else:
+                placeholder = det.edited_replacement or f"[REDACTED_{det.category.upper()}]"
             start, end = det.start_offset, det.end_offset
             if 0 <= start < end <= len(text):
                 text = f"{text[:start]}{placeholder}{text[end:]}"

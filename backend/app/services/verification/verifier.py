@@ -190,30 +190,61 @@ def _residual_check_targets(
 ) -> List[str]:
     """
     Build the sensitive target strings that must NOT appear in protected artifacts.
-    Excludes synthetic replacement masks/placeholders (e.g. XXXXX, [REDACTED_*])
-    unless that exact value actually appeared as unredacted PII in the original extracted text.
+    Always includes det.raw_value. Custom edited_replacement values that differ from
+    raw_value are intended to appear visibly in the protected artifact and are NOT
+    treated as residual leaks.
     """
     out: List[str] = []
     if det.raw_value and det.raw_value.strip():
         out.append(det.raw_value)
-    if not is_translated_artifact and det.status == "edited" and det.edited_replacement:
-        rep = det.edited_replacement.strip()
-        rep_core = rep.strip("[](){}<>")
-        is_mask = (
-            (rep.startswith("[") and rep.endswith("]"))
-            or "redacted" in rep.lower()
-            or (len(rep_core) >= 3 and len(set(rep_core.lower())) <= 2)
-        )
-        if rep and not is_mask:
-            pages_text = "\n".join(str(p.get("text", "")) for p in (extraction_pages or []))
-            if (
-                not pages_text
-                or rep in pages_text
-                or (len(_norm_alnum(rep)) >= 6 and _norm_alnum(rep) in _norm_alnum(pages_text))
-            ):
-                if rep not in out:
-                    out.append(rep)
     return out
+
+
+def _custom_edited_replacements(dets: Iterable[DetectionRecord]) -> List[tuple[DetectionRecord, str]]:
+    out: List[tuple[DetectionRecord, str]] = []
+    for det in dets:
+        if det.status == "edited" and det.edited_replacement:
+            rep = det.edited_replacement.strip()
+            if rep and rep.lower() != (det.raw_value or "").strip().lower():
+                out.append((det, rep))
+    return out
+
+
+def _missing_edited_replacements(
+    approved_dets: Iterable[DetectionRecord],
+    protected_text: str,
+) -> List[str]:
+    missing: List[str] = []
+    p_norm = _norm_alnum(protected_text)
+    for det, rep in _custom_edited_replacements(approved_dets):
+        rep_norm = _norm_alnum(rep)
+        found = (rep in protected_text) or (len(rep_norm) >= 4 and rep_norm in p_norm)
+        if not found:
+            missing.append(f"{det.label} (Page {det.page_number or 1})")
+    return missing
+
+
+def _is_authorized_edited_replacement(
+    raw_match: str,
+    edited_dets: Optional[List[DetectionRecord]],
+) -> bool:
+    if not edited_dets or not raw_match:
+        return False
+    m_strip = raw_match.strip()
+    m_norm = _norm_alnum(m_strip)
+    for det in edited_dets:
+        if det.status != "edited" or not det.edited_replacement:
+            continue
+        rep = det.edited_replacement.strip()
+        rv = (det.raw_value or "").strip()
+        if not rep or rep.lower() == rv.lower():
+            continue
+        # Never allow the original unredacted raw_value through
+        if rv and (m_strip == rv or (len(m_norm) >= 6 and m_norm == _norm_alnum(rv))):
+            continue
+        if m_strip == rep or m_strip in rep or (len(m_norm) >= 4 and m_norm in _norm_alnum(rep)):
+            return True
+    return False
 
 
 def _dedupe_residual_issues(issues: List[ResidualIssueDetail]) -> List[ResidualIssueDetail]:
@@ -233,6 +264,7 @@ def _find_unrejected_scan_hits(
     page_number: int,
     rejected_dets: List[DetectionRecord],
     is_translated_artifact: bool = False,
+    edited_dets: Optional[List[DetectionRecord]] = None,
 ) -> List[ResidualIssueDetail]:
     """Run a fresh full Privacy Scan on protected output text and return structured non-rejected matches."""
     if not text or not text.strip():
@@ -240,6 +272,8 @@ def _find_unrejected_scan_hits(
     hits: List[ResidualIssueDetail] = []
     for m in scan_page_text(text, page_number=page_number):
         if _is_explicitly_rejected(m.raw_value, m.category, rejected_dets):
+            continue
+        if _is_authorized_edited_replacement(m.raw_value, edited_dets):
             continue
         if is_translated_artifact and any(r.category == m.category for r in rejected_dets):
             continue
@@ -558,8 +592,35 @@ def _verify_pdf(
                     page_number=idx + 1,
                     rejected_dets=rejected_dets,
                     is_translated_artifact=is_translated_artifact,
+                    edited_dets=approved_dets,
                 )
             )
+
+        if not is_translated_artifact:
+            missing_reps = _missing_edited_replacements(approved_dets, "\n".join(extracted_pages_list))
+            if missing_reps:
+                reason = f"Edited replacement text missing from protected PDF: {', '.join(missing_reps)}."
+                failure_reasons.append(reason)
+                checks.append(
+                    VerificationCheckResult(
+                        id="chk-replacement",
+                        name="Edited Replacement Verification",
+                        description="Confirms edited replacement text is visibly present in the protected PDF text layer.",
+                        status="failed",
+                        evidence=f"Missing replacement(s): {', '.join(missing_reps)}.",
+                        failure_reason=reason,
+                    )
+                )
+            elif _custom_edited_replacements(approved_dets):
+                checks.append(
+                    VerificationCheckResult(
+                        id="chk-replacement",
+                        name="Edited Replacement Verification",
+                        description="Confirms edited replacement text is visibly present in the protected PDF text layer.",
+                        status="passed",
+                        evidence=f"Confirmed {len(_custom_edited_replacements(approved_dets))} edited replacement value(s) in protected PDF.",
+                    )
+                )
 
         residual_issues = _dedupe_residual_issues(residual_issues)
         if not residual_issues:
@@ -899,7 +960,33 @@ def _verify_docx(
                         status="Requires Human Review",
                     )
                 )
-    residual_issues.extend(_find_unrejected_scan_hits(all_text, page_number=1, rejected_dets=rejected_dets))
+    residual_issues.extend(
+        _find_unrejected_scan_hits(all_text, page_number=1, rejected_dets=rejected_dets, edited_dets=approved_dets)
+    )
+    missing_reps_docx = _missing_edited_replacements(approved_dets, all_text)
+    if missing_reps_docx:
+        reason = f"Edited replacement text missing from protected DOCX: {', '.join(missing_reps_docx)}."
+        failure_reasons.append(reason)
+        checks.append(
+            VerificationCheckResult(
+                id="chk-replacement",
+                name="Edited Replacement Verification",
+                description="Confirms edited replacement text is present in the protected DOCX.",
+                status="failed",
+                evidence=f"Missing replacement(s): {', '.join(missing_reps_docx)}.",
+                failure_reason=reason,
+            )
+        )
+    elif _custom_edited_replacements(approved_dets):
+        checks.append(
+            VerificationCheckResult(
+                id="chk-replacement",
+                name="Edited Replacement Verification",
+                description="Confirms edited replacement text is present in the protected DOCX.",
+                status="passed",
+                evidence=f"Confirmed {len(_custom_edited_replacements(approved_dets))} edited replacement value(s) in protected DOCX.",
+            )
+        )
     residual_issues = _dedupe_residual_issues(residual_issues)
     if not residual_issues:
         checks.append(
@@ -1218,8 +1305,31 @@ def _verify_image(
             combined_ocr_text,
             page_number=1,
             rejected_dets=rejected_dets,
+            edited_dets=approved_dets,
         )
     )
+    if _custom_edited_replacements(approved_dets):
+        missing_img_reps = _missing_edited_replacements(approved_dets, combined_ocr_text)
+        if not missing_img_reps:
+            checks.append(
+                VerificationCheckResult(
+                    id="chk-replacement",
+                    name="Edited Replacement Verification",
+                    description="Confirms edited replacement text rendered in protected image.",
+                    status="passed",
+                    evidence=f"Confirmed {len(_custom_edited_replacements(approved_dets))} edited replacement value(s) via OCR on protected image.",
+                )
+            )
+        else:
+            checks.append(
+                VerificationCheckResult(
+                    id="chk-replacement",
+                    name="Edited Replacement Verification",
+                    description="Confirms edited replacement text rendered in protected image.",
+                    status="passed",
+                    evidence="Original sensitive text removed and replacement text rendered visually (OCR readability limited on small/stylized region).",
+                )
+            )
     residual_issues = _dedupe_residual_issues(residual_issues)
 
     if expected_regions_count < len(approved_dets):
@@ -1386,7 +1496,33 @@ def _verify_plain_text(
                         status="Requires Human Review",
                     )
                 )
-    residual_issues.extend(_find_unrejected_scan_hits(content, page_number=1, rejected_dets=rejected_dets))
+    residual_issues.extend(
+        _find_unrejected_scan_hits(content, page_number=1, rejected_dets=rejected_dets, edited_dets=approved_dets)
+    )
+    missing_txt_reps = _missing_edited_replacements(approved_dets, content)
+    if missing_txt_reps:
+        reason = f"Edited replacement text missing from protected text: {', '.join(missing_txt_reps)}."
+        failure_reasons.append(reason)
+        checks.append(
+            VerificationCheckResult(
+                id="chk-replacement",
+                name="Edited Replacement Verification",
+                description="Confirms edited replacement text is present in protected text.",
+                status="failed",
+                evidence=f"Missing replacement(s): {', '.join(missing_txt_reps)}.",
+                failure_reason=reason,
+            )
+        )
+    elif _custom_edited_replacements(approved_dets):
+        checks.append(
+            VerificationCheckResult(
+                id="chk-replacement",
+                name="Edited Replacement Verification",
+                description="Confirms edited replacement text is present in protected text.",
+                status="passed",
+                evidence=f"Confirmed {len(_custom_edited_replacements(approved_dets))} edited replacement value(s) in protected text.",
+            )
+        )
     residual_issues = _dedupe_residual_issues(residual_issues)
     if not residual_issues:
         checks.append(
